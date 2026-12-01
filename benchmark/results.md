@@ -6,7 +6,7 @@
 |---|---|
 | Hardware | Apple M4 Pro, 24 GB unified memory |
 | OS | macOS 27.2.1 |
-| Sillycon | init |
+| Sillycon | 6a5a7d2 |
 | llama.cpp | a1973da (llama-bench) |
 | Ollama | 0.40.19 |
 | Sampling | greedy (temperature 0) |
@@ -23,25 +23,32 @@
 | Llama-3.2-1B | llama | dense | 16 | 2048 | 32/8 | 64 | - | MXFP4 |
 | Granite-3.1-1B-A400M | granitemoe | MoE | 24 | 1024 | 16/8 | 64 | 32/8 | MXFP4 |
 
-## Decode throughput (tok/s)
+## Decode throughput (tok/s, 128 tokens after a 512-token prompt)
 
 | Model | Sillycon | llama.cpp | Ollama | Speedup vs llama.cpp | Speedup vs Ollama |
 |---|---|---|---|---|---|
-| Inkling-2-Mini | 38.46 | 26.28 | 28.03 | 1.46x | 1.37x |
-| Qwen3-0.6B | 215.08 | 284.45 | 271.20 | 0.76x | 0.79x |
-| Llama-3.2-1B | 165.54 | 212.11 | 207.68 | 0.78x | 0.80x |
-| Granite-3.1-1B-A400M | 261.20 | 282.58 | 277.07 | 0.92x | 0.94x |
+| Inkling-2-Mini | 33.84 | 25.99 | - | 1.30x | - |
+| Qwen3-0.6B | 181.60 | 228.47 | 201.96 | 0.79x | 0.90x |
+| Llama-3.2-1B | 132.44 | 160.17 | 150.34 | 0.83x | 0.88x |
+| Granite-3.1-1B-A400M | 205.87 | 219.17 | 209.27 | 0.94x | 0.98x |
 
-## Prefill throughput (tok/s)
+## Prefill throughput (tok/s, 512-token prompt)
 
-| Model | Prompt tokens | Sillycon | llama.cpp | Ollama |
-|---|---|---|---|---|
-| Inkling-2-Mini | 5 | 33.41 | 72.75 (pp16) | 177.00 |
-| Qwen3-0.6B | 14 | 216.62 | 1850.56 (pp14) | - |
-| Llama-3.2-1B | 15 | 164.46 | 1300.65 (pp14) | - |
-| Granite-3.1-1B-A400M | 15 | 261.29 | 667.03 (pp14) | - |
+| Model | Sillycon batched | Sillycon serial | llama.cpp (pp512) | Ollama (~500-tok prompt) | Speedup vs llama.cpp | Speedup vs Ollama |
+|---|---|---|---|---|---|---|
+| Inkling-2-Mini | 312.97 | 35.85 | 259.74 | - | 1.20x | - |
+| Qwen3-0.6B | 4183.77 | 202 | 4939.38 | 4693.34 | 0.85x | 0.89x |
+| Llama-3.2-1B | 2282.21 | 138 | 2677.05 | 2575.72 | 0.85x | 0.89x |
+| Granite-3.1-1B-A400M | 4221.77 | 222 | 5209.14 | 4665.06 | 0.81x | 0.90x |
 
-Sillycon prefill is token-by-token decode (no batched prefill). Ollama small-model prefill omitted: repeated runs hit its prompt cache.
+Ollama Inkling-2-Mini: not run (insufficient disk for model import). Sillycon context 1024, llama.cpp/Ollama context 4096.
+
+## Batched prefill correctness (step-0 logits vs serial prefill)
+
+| Model | Max KL | Top-1 match |
+|---|---|---|
+| Inkling-2-Mini | 2.712e-03 | 8/8 |
+| Llama-3.2-1B | 7e-07 | 1/1 |
 
 ## Correctness vs llama.cpp reference logits (f16 KV, 31-32 greedy steps)
 

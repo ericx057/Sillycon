@@ -21,7 +21,7 @@ def main():
         sys.exit("usage: ollama_bench.py <model> <prompt> <n_predict>")
     model, prompt, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
     for run in range(RUNS):
-        r = generate(model, prompt, n)
+        r = generate(model, f"{run} {prompt}", n)
         if "error" in r:
             sys.exit(r["error"])
         print(f"run={run} prompt_tokens={r['prompt_eval_count']} "
