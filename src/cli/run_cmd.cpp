@@ -4,6 +4,7 @@
 #include "sillycon/model/gguf_file.h"
 #include "sillycon/model/inkling2.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <iostream>
@@ -16,6 +17,7 @@ namespace sillycon {
 namespace {
 
 constexpr uint32_t kMaxGen = 1u << 20;
+constexpr uint32_t kMaxPrefillReps = 1000;
 
 Result<std::vector<uint32_t>> parse_ids(const std::string& s) {
     std::vector<uint32_t> ids;
@@ -37,6 +39,10 @@ int run_model(const RunOptions& o) {
     auto ids = parse_ids(o.tokens);
     if (!ids) {
         std::cerr << "Error: " << ids.error().message << "\n";
+        return 1;
+    }
+    if (o.prefill_reps == 0 || o.prefill_reps > kMaxPrefillReps) {
+        std::cerr << "Error: --prefill-reps must be in [1, " << kMaxPrefillReps << "]\n";
         return 1;
     }
     if (o.gen > kMaxGen) {
@@ -74,7 +80,24 @@ int run_model(const RunOptions& o) {
     uint32_t pos = 0;
     uint32_t next = 0;
     double prefill_ms = 0;
-    for (size_t i = 0; i < ids.value().size(); ++i) {
+    if constexpr (requires { r.prefill(ids.value(), pos, lp); }) {
+        if (!o.serial_prefill) {
+            std::vector<double> times;
+            for (uint32_t rep = 0; rep < o.prefill_reps; ++rep) {
+                auto s = r.prefill(ids.value(), 0, lp);
+                if (!s) {
+                    std::cerr << "Error: " << s.error().message << "\n";
+                    return 1;
+                }
+                next = s.value();
+                times.push_back(r.last_timing().wall_ms);
+            }
+            std::sort(times.begin(), times.end());
+            pos = uint32_t(ids.value().size());
+            prefill_ms = times[times.size() / 2];
+        }
+    }
+    for (size_t i = pos; i < ids.value().size(); ++i) {
         const bool last = i + 1 == ids.value().size();
         auto s = r.step(ids.value()[i], pos, last ? lp : nullptr);
         ++pos;

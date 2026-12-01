@@ -47,6 +47,7 @@ public:
     static Result<std::unique_ptr<DecoderRunner>> create(const std::string& gguf_path, const Inkling2Options& opts);
 
     Result<uint32_t> step(uint32_t token, uint32_t pos, std::vector<float>* logits = nullptr);
+    Result<uint32_t> prefill(const std::vector<uint32_t>& tokens, uint32_t pos, std::vector<float>* logits = nullptr);
     void reset();
 
     [[nodiscard]] const DecoderConfig& config() const;

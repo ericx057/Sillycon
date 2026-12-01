@@ -27,7 +27,7 @@ void print_usage() {
         << "  generate --model <dir> --prompt <text> [--draft-model <dir>] [--max-tokens N] [--kv-fp8] [--no-spec]\n"
         << "  bench [--model <dir>] [--quant fp4|fp8|fp16|q4] [--layers N] [--hidden N] [--prompt-len N] [--gen-len N] [--batch N] [--kv-fp8]\n"
         << "  serve --model <dir> [--host 127.0.0.1] [--port 8080] [--kv-fp8]\n"
-        << "  run --model <file.gguf> --tokens \"<ids>\" [--gen N] [--ctx N] [--best-fit] [--kv f16|tq4] [--logits-out <file>]\n"
+        << "  run --model <file.gguf> --tokens \"<ids>\" [--gen N] [--ctx N] [--best-fit] [--kv f16|tq4] [--serial-prefill] [--prefill-reps <n>] [--logits-out <file>]\n"
         << "  calibrate-tools --model <dir> --tools <tools.json> --out <probe.safetensors>\n";
 }
 
@@ -243,6 +243,8 @@ int main(int argc, char** argv) {
         else if (arg == "--ctx") run_opts.ctx = static_cast<uint32_t>(std::atoi(next().c_str()));
         else if (arg == "--logits-out") run_opts.logits_out = next();
         else if (arg == "--best-fit") run_opts.best_fit = true;
+        else if (arg == "--serial-prefill") run_opts.serial_prefill = true;
+        else if (arg == "--prefill-reps") run_opts.prefill_reps = static_cast<uint32_t>(std::atoi(next().c_str()));
         else if (arg == "--kv") {
             const std::string kv = next();
             if (kv != "f16" && kv != "tq4") {

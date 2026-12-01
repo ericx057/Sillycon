@@ -14,6 +14,7 @@ namespace {
 constexpr const char* kKernelNames[] = {
     "k_get_row", "k_attn_decode", "k_attn_reduce", "k_rmsnorm", "k_head_norm", "k_short_conv",
     "k_state_mix", "k_router", "k_glu", "k_weighted_sum", "k_gated_update", "k_argmax", "k_copy",
+    "k_moe_group",
 };
 static_assert(sizeof(kKernelNames) / sizeof(kKernelNames[0]) == size_t(Kernel::Count));
 
@@ -94,6 +95,21 @@ Result<std::unique_ptr<KernelLibrary>> KernelLibrary::create(void* mtl_device, v
             id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:fn error:&error];
             if (!ps) return err("gemv pipeline failed for weight type " + std::to_string(type));
             out->gemv_pipelines_[i] = (__bridge_retained void*)ps;
+            id<MTLFunction> gfn = [lib newFunctionWithName:@"k_gemm" constantValues:fc error:&error];
+            if (!gfn) return err("missing kernel k_gemm");
+            id<MTLComputePipelineState> gps = [dev newComputePipelineStateWithFunction:gfn error:&error];
+            if (!gps) return err("gemm pipeline failed for weight type " + std::to_string(type));
+            out->gemm_pipelines_[i] = (__bridge_retained void*)gps;
+        }
+        for (size_t i = 0; i < out->attn_prefill_pipelines_.size(); ++i) {
+            MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
+            const uint32_t hd = kargs::kAttnPrefillHeadDims[i];
+            [fc setConstantValue:&hd type:MTLDataTypeUInt atIndex:2];
+            id<MTLFunction> fn = [lib newFunctionWithName:@"k_attn_prefill" constantValues:fc error:&error];
+            if (!fn) return err("missing kernel k_attn_prefill");
+            id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:fn error:&error];
+            if (!ps) return err("attention prefill pipeline failed for head_dim " + std::to_string(hd));
+            out->attn_prefill_pipelines_[i] = (__bridge_retained void*)ps;
         }
         return out;
     }
@@ -105,6 +121,12 @@ KernelLibrary::~KernelLibrary() {
         if (p) CFRelease(p);
     }
     for (void* p : gemv_pipelines_) {
+        if (p) CFRelease(p);
+    }
+    for (void* p : gemm_pipelines_) {
+        if (p) CFRelease(p);
+    }
+    for (void* p : attn_prefill_pipelines_) {
         if (p) CFRelease(p);
     }
 }
@@ -167,6 +189,40 @@ void GpuEncoder::gemv(const kargs::GemvDesc* descs, size_t count) {
         d.tile0 = tiles;
         const uint32_t rows_per_tile = kargs::kGemvThreads / d.lanes_per_row * gemv_rows(d.type);
         tiles += (d.rows + rows_per_tile - 1) / rows_per_tile * grid_mats;
+        batch.d[batch.n_desc++] = d;
+    }
+    if (batch.n_desc > 0) submit(true);
+}
+
+void* KernelLibrary::attn_prefill_pipeline(uint32_t head_dim) const {
+    for (size_t i = 0; i < std::size(kargs::kAttnPrefillHeadDims); ++i) {
+        if (kargs::kAttnPrefillHeadDims[i] == head_dim) return attn_prefill_pipelines_[i];
+    }
+    return nullptr;
+}
+
+void* KernelLibrary::gemm_pipeline(uint32_t weight_type) const {
+    for (size_t i = 0; i < std::size(kargs::kWeightTypes); ++i) {
+        if (kargs::kWeightTypes[i] == weight_type) return gemm_pipelines_[i];
+    }
+    return nullptr;
+}
+
+void GpuEncoder::gemm(const kargs::GemmDesc* descs, size_t count) {
+    kargs::GemmArgs batch{};
+    uint32_t tiles = 0;
+    auto submit = [&](bool barrier) {
+        dispatch_pipeline(lib_.gemm_pipeline(batch.d[0].type), &batch, sizeof(batch), {tiles}, {kargs::kGemmThreads},
+                          barrier);
+        batch.n_desc = 0;
+        tiles = 0;
+    };
+    for (size_t i = 0; i < count; ++i) {
+        kargs::GemmDesc d = descs[i];
+        if (batch.n_desc == kargs::kGemmMaxDesc || (batch.n_desc > 0 && batch.d[0].type != d.type)) submit(false);
+        d.row_tiles = (d.rows + kargs::kGemmBM - 1) / kargs::kGemmBM;
+        d.tile0 = tiles;
+        tiles += d.row_tiles * ((d.n_tok + kargs::kGemmBN - 1) / kargs::kGemmBN) * std::max(1u, d.n_mats);
         batch.d[batch.n_desc++] = d;
     }
     if (batch.n_desc > 0) submit(true);

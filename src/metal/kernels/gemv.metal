@@ -109,12 +109,13 @@ struct GetRowArgs {
 };
 
 kernel void k_get_row(constant GetRowArgs& a [[buffer(0)]],
-                      uint c [[thread_position_in_grid]]) {
+                      uint2 gid [[thread_position_in_grid]]) {
+    const uint c = gid.x;
     if (c >= a.cols / 16) return;
-    device const uchar* row = a.table + ulong(a.index[0]) * row_bytes(a.type, a.cols);
+    device const uchar* row = a.table + ulong(a.index[gid.y]) * row_bytes(a.type, a.cols);
     float4 v[4];
     load16(a.type, row, c, v);
-    device float4* o = (device float4*)(a.out + c * 16);
+    device float4* o = (device float4*)(a.out + ulong(gid.y) * a.cols + c * 16);
     const float s = a.scale != 0.0f ? a.scale : 1.0f;
     for (uint i = 0; i < 4; ++i) o[i] = v[i] * s;
 }

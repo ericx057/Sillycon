@@ -77,7 +77,143 @@ std::vector<uint8_t> quantize_q8_0(const std::vector<float>& w, std::vector<floa
     return out;
 }
 
+std::vector<uint8_t> random_mxfp4(std::mt19937& rng, uint32_t rows, uint32_t cols, std::vector<float>& deq) {
+    const float e2m1[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    std::vector<uint8_t> w;
+    for (uint32_t b = 0; b < rows * (cols / 32); ++b) {
+        const uint8_t e = uint8_t(120 + rng() % 10);
+        w.push_back(e);
+        const float scale = std::ldexp(1.0f, int(e) - 127);
+        std::vector<float> vals(32);
+        for (uint32_t j = 0; j < 16; ++j) {
+            const uint8_t lo = rng() & 0xF, hi = rng() & 0xF;
+            w.push_back(uint8_t(lo | (hi << 4)));
+            vals[j] = (lo & 8 ? -1.0f : 1.0f) * e2m1[lo & 7] * scale;
+            vals[j + 16] = (hi & 8 ? -1.0f : 1.0f) * e2m1[hi & 7] * scale;
+        }
+        deq.insert(deq.end(), vals.begin(), vals.end());
+    }
+    return w;
+}
+
+void check_gemm(uint32_t type, uint32_t rows, uint32_t cols, uint32_t n_tok) {
+    Gpu g;
+    std::mt19937 rng(rows * 7 + n_tok);
+    std::vector<float> deq;
+    std::vector<uint8_t> w;
+    if (type == kargs::W_F32) {
+        deq = random_floats(rng, size_t(rows) * cols);
+        w.resize(deq.size() * sizeof(float));
+        std::memcpy(w.data(), deq.data(), w.size());
+    } else {
+        w = type == kargs::W_Q8_0 ? quantize_q8_0(random_floats(rng, size_t(rows) * cols), deq)
+                                  : random_mxfp4(rng, rows, cols, deq);
+    }
+    const uint32_t x_stride = cols + 32, y_stride = rows + 8;
+    const auto x = random_floats(rng, size_t(n_tok) * x_stride);
+    const auto bias = random_floats(rng, rows);
+    const auto y0 = random_floats(rng, size_t(n_tok) * y_stride);
+    id<MTLBuffer> wb = g.buffer(w), xb = g.buffer(x), bb = g.buffer(bias), yb = g.buffer(y0);
+    kargs::GemmDesc d{};
+    d.w = wb.gpuAddress;
+    d.x = xb.gpuAddress;
+    d.y = yb.gpuAddress;
+    d.bias = bb.gpuAddress;
+    d.rows = rows;
+    d.cols = cols;
+    d.n_tok = n_tok;
+    d.x_stride = x_stride;
+    d.y_stride = y_stride;
+    d.accumulate = 1;
+    d.out_scale = 0.5f;
+    d.type = type;
+    g.run([&](GpuEncoder& e) { e.gemm({d}); });
+    for (uint32_t t = 0; t < n_tok; ++t) {
+        for (uint32_t r = 0; r < y_stride; ++r) {
+            const size_t i = size_t(t) * y_stride + r;
+            if (r >= rows) {
+                REQUIRE(host(yb)[i] == y0[i]);
+                continue;
+            }
+            double dot = 0;
+            for (uint32_t c = 0; c < cols; ++c) dot += deq[size_t(r) * cols + c] * x[size_t(t) * x_stride + c];
+            REQUIRE_NEAR(host(yb)[i], y0[i] + (dot + bias[r]) * 0.5, 1e-2 * (1 + std::fabs(dot)));
+        }
+    }
+}
+
 }  // namespace
+
+TEST_CASE(gemm_q8_and_mxfp4_partial_tiles) {
+    check_gemm(kargs::W_Q8_0, 100, 96, 37);
+    check_gemm(kargs::W_MXFP4, 64, 128, 32);
+    check_gemm(kargs::W_MXFP4, 130, 64, 5);
+    check_gemm(kargs::W_F32, 32, 1024, 70);
+}
+
+TEST_CASE(moe_group_and_grouped_gemm) {
+    Gpu g;
+    std::mt19937 rng(11);
+    const uint32_t n_expert = 5, k = 2, n_tok = 70, rows = 72, cols = 64, slots = n_tok * k;
+    std::vector<float> deq;
+    const auto w = quantize_q8_0(random_floats(rng, size_t(n_expert) * rows * cols), deq);
+    std::vector<int32_t> ids(slots);
+    for (uint32_t t = 0; t < n_tok; ++t) {
+        ids[t * k] = int32_t(rng() % n_expert);
+        ids[t * k + 1] = int32_t((ids[t * k] + 1 + rng() % (n_expert - 1)) % n_expert);
+    }
+    const auto x = random_floats(rng, size_t(n_tok) * cols);
+    const auto xc = random_floats(rng, size_t(slots) * cols);
+    id<MTLBuffer> wb = g.buffer(w), xb = g.buffer(x), xcb = g.buffer(xc), ib = g.buffer(ids);
+    id<MTLBuffer> ob = g.buffer(std::vector<uint32_t>(n_expert + 1)), mb = g.buffer(std::vector<uint32_t>(slots));
+    id<MTLBuffer> gb = g.buffer(std::vector<float>(size_t(slots) * rows));
+    id<MTLBuffer> sb = g.buffer(std::vector<float>(size_t(slots) * rows));
+    kargs::GemmDesc d{};
+    d.w = wb.gpuAddress;
+    d.row_map = mb.gpuAddress;
+    d.expert_off = ob.gpuAddress;
+    d.mat_stride = w.size() / n_expert;
+    d.n_mats = n_expert;
+    d.rows = rows;
+    d.cols = cols;
+    d.n_tok = n_tok;
+    d.x_stride = cols;
+    d.y_stride = rows;
+    d.type = kargs::W_Q8_0;
+    kargs::GemmDesc gather = d, scatter = d;
+    gather.x = xb.gpuAddress;
+    gather.y = gb.gpuAddress;
+    gather.x_div = k;
+    scatter.x = xcb.gpuAddress;
+    scatter.y = sb.gpuAddress;
+    scatter.y_map = 1;
+    g.run([&](GpuEncoder& e) {
+        e.dispatch(Kernel::MoeGroup, kargs::MoeGroupArgs{ib.gpuAddress, ob.gpuAddress, mb.gpuAddress, slots, n_expert},
+                   {1}, {64});
+        e.gemm({gather, scatter});
+    });
+    const auto* off = static_cast<const uint32_t*>(ob.contents);
+    const auto* map = static_cast<const uint32_t*>(mb.contents);
+    REQUIRE(off[0] == 0 && off[n_expert] == slots);
+    std::vector<bool> seen(slots);
+    for (uint32_t e = 0; e < n_expert; ++e) {
+        for (uint32_t i = off[e]; i < off[e + 1]; ++i) {
+            const uint32_t s = map[i];
+            REQUIRE(s < slots && !seen[s] && uint32_t(ids[s]) == e);
+            seen[s] = true;
+            for (uint32_t r = 0; r < rows; ++r) {
+                const float* wr = deq.data() + (size_t(e) * rows + r) * cols;
+                double dg = 0, ds = 0;
+                for (uint32_t c = 0; c < cols; ++c) {
+                    dg += wr[c] * x[size_t(s / k) * cols + c];
+                    ds += wr[c] * xc[size_t(i) * cols + c];
+                }
+                REQUIRE_NEAR(host(gb)[size_t(i) * rows + r], dg, 1e-2 * (1 + std::fabs(dg)));
+                REQUIRE_NEAR(host(sb)[size_t(s) * rows + r], ds, 1e-2 * (1 + std::fabs(ds)));
+            }
+        }
+    }
+}
 
 TEST_CASE(pool_first_fit_vs_best_fit_placement) {
     for (auto policy : {FitPolicy::FirstFit, FitPolicy::BestFit}) {

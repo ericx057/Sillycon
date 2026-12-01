@@ -35,6 +35,10 @@ inline ulong row_bytes(uint type, uint cols) {
     }
 }
 
+inline uint load_u32_unaligned(device const uchar* p) {
+    return uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
+}
+
 inline void load16_q8_0(device const uchar* row, uint c, thread float4* o) {
     device const uchar* blk = row + (c >> 1) * 34;
     const float d = float(*(device const half*)blk);
@@ -96,8 +100,20 @@ inline void load16_q5_k(device const uchar* row, uint c, thread float4* o) {
     }
 }
 
+inline void load16_mxfp4(device const uchar* row, uint c, thread float4* o) {
+    device const uchar* blk = row + (c >> 1) * 17;
+    const uint shift = (c & 1) * 4;
+    const float d = as_type<float>(uint(blk[0]) << 23) * 16384.0f;
+    for (uint i = 0; i < 4; ++i) {
+        const uint q = load_u32_unaligned(blk + 1 + 4 * i) >> shift;
+        const ushort4 n = ushort4(q & 0xF, (q >> 8) & 0xF, (q >> 16) & 0xF, (q >> 24) & 0xF);
+        o[i] = float4(e2m1x4(n)) * d;
+    }
+}
+
 inline void load16(uint type, device const uchar* row, uint c, thread float4* o) {
     switch (type) {
+        case W_MXFP4: load16_mxfp4(row, c, o); return;
         case W_Q8_0: load16_q8_0(row, c, o); return;
         case W_NVFP4: load16_nvfp4(row, c, o); return;
         case W_Q5_K: load16_q5_k(row, c, o); return;
@@ -159,10 +175,6 @@ inline float dot_unit_nvfp4(device const uchar* row, uint u, thread const float4
                      dot(e2m1_pair_bytes(q.z >> 4), x[6]) + dot(e2m1_pair_bytes(q.w >> 4), x[7]);
     const ushort sc = *(device const ushort*)(blk + s);
     return (a0 * ue4m3_bits_to_float(sc & 0xFF) + a1 * ue4m3_bits_to_float(sc >> 8)) * 16384.0f;
-}
-
-inline uint load_u32_unaligned(device const uchar* p) {
-    return uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
 }
 
 inline float dot_unit_mxfp4(device const uchar* row, uint u, thread const float4* x) {

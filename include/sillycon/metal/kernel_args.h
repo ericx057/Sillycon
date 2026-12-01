@@ -53,6 +53,47 @@ struct GemvDesc {
 };
 static_assert(sizeof(GemvDesc) == 104);
 
+constexpr uint32_t kAttnPrefillBQ = 8;
+constexpr uint32_t kAttnPrefillThreads = 128;
+constexpr uint32_t kAttnPrefillHeadDims[] = {32, 64, 96, 128};
+constexpr uint32_t kKvPositionAlign = 64;
+constexpr uint32_t kGemmMaxDesc = 4;
+constexpr uint32_t kGemmBM = 64;
+constexpr uint32_t kGemmBN = 64;
+constexpr uint32_t kGemmBK = 32;
+constexpr uint32_t kGemmThreads = 256;
+
+struct GemmDesc {
+    gpu_ptr w;
+    gpu_ptr x;
+    gpu_ptr y;
+    gpu_ptr bias;
+    gpu_ptr row_map;
+    gpu_ptr expert_off;
+    uint64_t mat_stride;
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t n_tok;
+    uint32_t x_stride;
+    uint32_t y_stride;
+    uint32_t accumulate;
+    float out_scale;
+    uint32_t tile0;
+    uint32_t row_tiles;
+    uint32_t type;
+    uint32_t x_div;
+    uint32_t y_map;
+    uint32_t n_mats;
+    uint32_t _pad;
+};
+static_assert(sizeof(GemmDesc) == 112);
+
+struct GemmArgs {
+    uint32_t n_desc;
+    uint32_t _pad[3];
+    GemmDesc d[kGemmMaxDesc];
+};
+
 struct GemvArgs {
     uint32_t n_desc;
     uint32_t _pad[3];
@@ -88,6 +129,8 @@ struct AttnArgs {
     gpu_ptr k_scale;
     gpu_ptr v_scale;
     uint32_t kv_quant;
+    uint32_t window;
+    uint32_t n_tok;
     uint32_t _pad;
 };
 
@@ -99,7 +142,7 @@ struct AttnReduceArgs {
     uint32_t head_dim;
     uint32_t n_split;
     uint32_t kv_quant;
-    uint32_t _pad;
+    uint32_t n_head;
 };
 
 struct NormDesc {
@@ -133,8 +176,12 @@ struct HeadNormDesc {
     uint32_t rope_style;
     uint32_t tq;
     gpu_ptr cache_scale;
+    uint32_t x_tok;
+    uint32_t cache_tok;
+    uint32_t scale_tok;
+    uint32_t ring;
 };
-static_assert(sizeof(HeadNormDesc) == 88);
+static_assert(sizeof(HeadNormDesc) == 104);
 
 struct HeadNormArgs {
     uint32_t n_desc;
@@ -195,6 +242,14 @@ struct GluArgs {
     uint32_t op;
     float alpha;
     float beta;
+};
+
+struct MoeGroupArgs {
+    gpu_ptr ids;
+    gpu_ptr offsets;
+    gpu_ptr row_map;
+    uint32_t n_slots;
+    uint32_t n_expert;
 };
 
 struct WeightedSumArgs {

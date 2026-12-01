@@ -31,6 +31,7 @@ find_library(ACCELERATE_FRAMEWORK Accelerate REQUIRED)
 set(KERNEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/kernels/quant.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/kernels/gemv.metal
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/kernels/gemm.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/kernels/attention.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/kernels/ops.metal
 )

@@ -13,6 +13,8 @@ struct RunOptions {
     uint32_t ctx = 4096;
     bool best_fit = false;
     bool kv_tq4 = false;
+    bool serial_prefill = false;
+    uint32_t prefill_reps = 1;
 };
 
 int cmd_run(const RunOptions& o);

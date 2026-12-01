@@ -13,15 +13,18 @@ struct NormArgs {
 };
 
 kernel void k_rmsnorm(constant NormArgs& a [[buffer(0)]],
-                      uint tg [[threadgroup_position_in_grid]],
-                      uint tid [[thread_position_in_threadgroup]],
-                      uint nt [[threads_per_threadgroup]]) {
+                      uint2 tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]],
+                      uint2 nt2 [[threads_per_threadgroup]]) {
+    const uint nt = nt2.x;
     threadgroup float scratch[32];
-    constant NormDesc& d = a.d[tg];
+    constant NormDesc& d = a.d[tg.x];
+    device const float* x = d.x + ulong(tg.y) * a.n;
+    device float* y = d.y + ulong(tg.y) * a.n;
     float ss = 0.0f;
-    for (uint i = tid; i < a.n; i += nt) ss += d.x[i] * d.x[i];
+    for (uint i = tid; i < a.n; i += nt) ss += x[i] * x[i];
     const float scale = rsqrt(tg_sum(ss, scratch, tid, nt) / float(a.n) + a.eps);
-    for (uint i = tid; i < a.n; i += nt) d.y[i] = d.x[i] * scale * (d.w ? d.w[i] : 1.0f);
+    for (uint i = tid; i < a.n; i += nt) y[i] = x[i] * scale * (d.w ? d.w[i] : 1.0f);
 }
 
 enum HeadNormMode : uint {
@@ -53,6 +56,10 @@ struct HeadNormDesc {
     uint rope_style;
     uint tq;
     device half* cache_scale;
+    uint x_tok;
+    uint cache_tok;
+    uint scale_tok;
+    uint ring;
 };
 
 struct HeadNormArgs {
@@ -62,22 +69,29 @@ struct HeadNormArgs {
 };
 
 kernel void k_head_norm(constant HeadNormArgs& a [[buffer(0)]],
-                        uint tg [[threadgroup_position_in_grid]],
-                        uint tid [[thread_position_in_threadgroup]],
-                        uint nt [[threads_per_threadgroup]]) {
+                        uint2 tg2 [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint2 nt2 [[threads_per_threadgroup]]) {
+    const uint nt = nt2.x;
     threadgroup float scratch[32];
     threadgroup float rot[KV_MAX_HEAD_DIM];
+    const uint tg = tg2.x;
     uint di = 0;
     while (di + 1 < a.n_desc && tg >= a.d[di + 1].head0) ++di;
     constant HeadNormDesc& d = a.d[di];
     const uint head = tg - d.head0;
+    const uint pos = d.pos + tg2.y;
+    const ulong slot = d.ring ? pos % d.ring : pos;
+    device float* xt = d.x + ulong(tg2.y) * d.x_tok;
+    device half* cache = (device half*)((device uchar*)d.cache + slot * d.cache_tok);
+    device half* cache_scale = (device half*)((device uchar*)d.cache_scale + slot * d.scale_tok);
     const ulong base = ulong(head) * d.head_dim;
 
     float factor = 1.0f;
     if (d.mode != HN_NONE) {
         float ss = 0.0f;
         for (uint i = tid; i < d.head_dim; i += nt) {
-            float v = d.x[base + i];
+            float v = xt[base + i];
             if (d.elem_scale) v *= d.elem_scale[base + i];
             ss += v * v;
         }
@@ -93,7 +107,7 @@ kernel void k_head_norm(constant HeadNormArgs& a [[buffer(0)]],
             i0 = rotate ? p : d.n_rot + 2 * (p - half_rot);
             i1 = rotate ? p + half_rot : i0 + 1;
         }
-        float v0 = d.x[base + i0], v1 = d.x[base + i1];
+        float v0 = xt[base + i0], v1 = xt[base + i1];
         if (d.elem_scale) {
             v0 *= d.elem_scale[base + i0];
             v1 *= d.elem_scale[base + i1];
@@ -105,7 +119,7 @@ kernel void k_head_norm(constant HeadNormArgs& a [[buffer(0)]],
             v1 *= d.weight[i1];
         }
         if (rotate) {
-            float theta = float(d.pos) * precise::pow(d.rope_base, -float(2 * p) / float(d.n_rot));
+            float theta = float(pos) * precise::pow(d.rope_base, -float(2 * p) / float(d.n_rot));
             if (d.rope_freqs) theta /= d.rope_freqs[p];
             const float c = precise::cos(theta), sn = precise::sin(theta);
             const float r0 = v0 * c - v1 * sn;
@@ -113,22 +127,22 @@ kernel void k_head_norm(constant HeadNormArgs& a [[buffer(0)]],
             v0 = r0;
         }
         if (d.tq != KVQ_ROTATE) {
-            d.x[base + i0] = v0;
-            d.x[base + i1] = v1;
+            xt[base + i0] = v0;
+            xt[base + i1] = v1;
         }
         if (d.tq != KVQ_NONE) {
             rot[i0] = v0 * tq_sign(i0);
             rot[i1] = v1 * tq_sign(i1);
         } else if (d.cache) {
-            d.cache[base + i0] = half(v0);
-            d.cache[base + i1] = half(v1);
+            cache[base + i0] = half(v0);
+            cache[base + i1] = half(v1);
         }
     }
     if (d.tq == KVQ_NONE) return;
     tg_fwht(rot, d.head_dim, tid, nt);
     const float rn = rsqrt(float(d.head_dim));
     if (d.tq == KVQ_ROTATE) {
-        for (uint i = tid; i < d.head_dim; i += nt) d.x[base + i] = rot[i] * rn;
+        for (uint i = tid; i < d.head_dim; i += nt) xt[base + i] = rot[i] * rn;
         return;
     }
     float ss = 0.0f;
@@ -136,11 +150,11 @@ kernel void k_head_norm(constant HeadNormArgs& a [[buffer(0)]],
     ss = tg_sum(ss, scratch, tid, nt);
     const float s = sqrt(ss) / float(d.head_dim);
     const float inv = s > 0.0f ? rn / s : 0.0f;
-    device uchar* codes = (device uchar*)d.cache + ulong(head) * (d.head_dim / 2);
+    device uchar* codes = (device uchar*)cache + ulong(head) * (d.head_dim / 2);
     for (uint p = tid; p < d.head_dim / 2; p += nt) {
         codes[p] = uchar(tq4_encode(rot[2 * p] * inv) | (tq4_encode(rot[2 * p + 1] * inv) << 4));
     }
-    if (tid == 0) d.cache_scale[head] = half(s);
+    if (tid == 0) cache_scale[head] = half(s);
 }
 
 constant constexpr uint CONV_MAX_LEN = 8;
@@ -279,8 +293,12 @@ struct RouterArgs {
 };
 
 kernel void k_router(constant RouterArgs& a [[buffer(0)]],
+                     uint tok [[threadgroup_position_in_grid]],
                      uint tid [[thread_position_in_threadgroup]],
                      uint nt [[threads_per_threadgroup]]) {
+    device const float* logits = a.logits + ulong(tok) * a.n_expert;
+    device int* ids = a.ids + ulong(tok) * a.k;
+    device float* weights = a.weights + ulong(tok) * a.k;
     threadgroup float sel[1024];
     threadgroup float prob[1024];
     threadgroup float red_v[32];
@@ -289,7 +307,7 @@ kernel void k_router(constant RouterArgs& a [[buffer(0)]],
     threadgroup float scratch[32];
 
     const bool live = tid < a.n_expert;
-    const float logit = live ? a.logits[tid] : -INFINITY;
+    const float logit = live ? logits[tid] : -INFINITY;
     float p;
     if (a.mode == GATE_SOFTMAX) {
         float mx = simd_max(logit);
@@ -330,7 +348,7 @@ kernel void k_router(constant RouterArgs& a [[buffer(0)]],
                     idx = red_i[s];
                 }
             }
-            a.ids[k] = int(idx);
+            ids[k] = int(idx);
             chosen[k] = prob[idx];
             sel[idx] = -INFINITY;
         }
@@ -340,7 +358,7 @@ kernel void k_router(constant RouterArgs& a [[buffer(0)]],
         float sum = 0.0f;
         for (uint k = 0; k < a.k; ++k) sum += chosen[k];
         const float div = a.normalize ? sum + a.norm_eps : 1.0f;
-        for (uint k = 0; k < a.k; ++k) a.weights[k] = chosen[k] / div * a.scale;
+        for (uint k = 0; k < a.k; ++k) weights[k] = chosen[k] / div * a.scale;
     }
 }
 
@@ -376,12 +394,51 @@ struct WeightedSumArgs {
 };
 
 kernel void k_weighted_sum(constant WeightedSumArgs& a [[buffer(0)]],
-                           uint i [[thread_position_in_grid]]) {
+                           uint2 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x;
     if (i >= a.n) return;
+    const ulong tok = gid.y;
+    device const float* y = a.y + tok * a.n_mats * a.n;
+    device const float* w = a.weights + tok * a.n_mats;
     float acc = 0.0f;
-    for (uint e = 0; e < a.n_mats; ++e) acc += a.weights[e] * a.y[ulong(e) * a.n + i];
+    for (uint e = 0; e < a.n_mats; ++e) acc += w[e] * y[ulong(e) * a.n + i];
     if (a.scale != 0.0f) acc *= a.scale;
-    a.out[i] = a.residual ? a.residual[i] + acc : acc;
+    const ulong o = tok * a.n + i;
+    a.out[o] = a.residual ? a.residual[o] + acc : acc;
+}
+
+struct MoeGroupArgs {
+    device const int* ids;
+    device uint* offsets;
+    device uint* row_map;
+    uint n_slots;
+    uint n_expert;
+};
+
+constant constexpr uint MOE_MAX_EXPERTS = 1024;
+
+kernel void k_moe_group(constant MoeGroupArgs& a [[buffer(0)]],
+                        uint tid [[thread_position_in_threadgroup]],
+                        uint nt [[threads_per_threadgroup]]) {
+    threadgroup atomic_uint cursor[MOE_MAX_EXPERTS];
+    for (uint e = tid; e < a.n_expert; e += nt) atomic_store_explicit(&cursor[e], 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tid; s < a.n_slots; s += nt) atomic_fetch_add_explicit(&cursor[a.ids[s]], 1, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        uint acc = 0;
+        for (uint e = 0; e < a.n_expert; ++e) {
+            const uint c = atomic_load_explicit(&cursor[e], memory_order_relaxed);
+            a.offsets[e] = acc;
+            atomic_store_explicit(&cursor[e], acc, memory_order_relaxed);
+            acc += c;
+        }
+        a.offsets[a.n_expert] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tid; s < a.n_slots; s += nt) {
+        a.row_map[atomic_fetch_add_explicit(&cursor[a.ids[s]], 1, memory_order_relaxed)] = s;
+    }
 }
 
 struct GatedUpdateDesc {

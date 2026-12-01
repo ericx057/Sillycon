@@ -27,6 +27,7 @@ enum class Kernel : uint8_t {
     GatedUpdate,
     Argmax,
     Copy,
+    MoeGroup,
     Count
 };
 
@@ -52,6 +53,8 @@ public:
 
     void gemv(const kargs::GemvDesc* descs, size_t count);
     void gemv(std::initializer_list<kargs::GemvDesc> descs) { gemv(descs.begin(), descs.size()); }
+    void gemm(const kargs::GemmDesc* descs, size_t count);
+    void gemm(std::initializer_list<kargs::GemmDesc> descs) { gemm(descs.begin(), descs.size()); }
     void flush();
 
     Result<double> commit_and_wait();
@@ -75,6 +78,8 @@ public:
 
     [[nodiscard]] void* pipeline(Kernel k) const { return pipelines_[size_t(k)]; }
     [[nodiscard]] void* gemv_pipeline(uint32_t weight_type) const;
+    [[nodiscard]] void* gemm_pipeline(uint32_t weight_type) const;
+    [[nodiscard]] void* attn_prefill_pipeline(uint32_t head_dim) const;
     [[nodiscard]] void* queue() const { return queue_; }
     [[nodiscard]] void* event() const { return event_; }
     uint64_t next_event_value() const { return ++event_value_; }
@@ -88,6 +93,8 @@ private:
     mutable uint64_t event_value_ = 0;
     std::array<void*, size_t(Kernel::Count)> pipelines_{};
     std::array<void*, std::size(kargs::kWeightTypes)> gemv_pipelines_{};
+    std::array<void*, std::size(kargs::kWeightTypes)> gemm_pipelines_{};
+    std::array<void*, std::size(kargs::kAttnPrefillHeadDims)> attn_prefill_pipelines_{};
 };
 
 }  // namespace sillycon
