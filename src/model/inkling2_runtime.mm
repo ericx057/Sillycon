@@ -1,5 +1,6 @@
 #include "inkling2_impl.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -21,47 +22,52 @@ Result<void> Inkling2Runner::Impl::allocate_runtime() {
     const uint32_t n_blocks = c.n_layer / c.block_size + 1;
     const uint32_t n_bank = (c.loop_end - c.loop_start) / c.block_size;
 
+    const size_t T = kPrefillChunk;
+    const size_t slots_t = T * c.n_expert_used;
     std::vector<std::pair<gpu_ptr*, size_t>> requests;
     auto req = [&](gpu_ptr* dst, size_t floats) { requests.push_back({dst, floats * sizeof(float)}); };
-    req(&a.x, n);
-    req(&a.prelude, n);
-    req(&a.bank_out, n);
-    req(&a.token, 1);
+    auto act = [&](gpu_ptr* dst, size_t per_tok) { req(dst, per_tok * T); };
+    act(&a.x, n);
+    act(&a.prelude, n);
+    act(&a.bank_out, n);
+    req(&a.token, T);
     req(&a.argmax, 1);
     a.blocks.assign(n_blocks, 0);
     a.bank.assign(n_bank, 0);
-    for (auto& b : a.blocks) req(&b, n);
-    for (auto& b : a.bank) req(&b, n);
+    for (auto& b : a.blocks) act(&b, n);
+    for (auto& b : a.bank) act(&b, n);
     for (uint32_t i = 0; i < 4; ++i) {
-        req(&a.mix[i], n);
-        req(&a.ctrl_out[i], n);
-        req(&a.msg[i], n);
-        req(&a.ctrl_norm[i], 2 * n);
-        req(&a.ctrl_down[i], c.gate_rank);
-        req(&a.ctrl_gain[i], n);
-        req(&a.ctrl_forget[i], n);
+        act(&a.mix[i], n);
+        act(&a.ctrl_out[i], n);
+        act(&a.msg[i], n);
+        act(&a.ctrl_norm[i], 2 * n);
+        act(&a.ctrl_down[i], c.gate_rank);
+        act(&a.ctrl_gain[i], n);
+        act(&a.ctrl_forget[i], n);
     }
-    for (auto& p : a.normed) req(&p, n);
-    req(&a.q, q_dim);
-    req(&a.k, kv_dim);
-    req(&a.v, kv_dim);
-    req(&a.r, c.n_head * c.n_rel);
-    req(&a.gate, q_dim);
-    req(&a.sink, c.n_head);
-    req(&a.k_taps, c.n_head_kv * c.conv_len);
-    req(&a.v_taps, c.n_head_kv * c.conv_len);
-    req(&a.attn_out, q_dim);
-    req(&a.partial, size_t(c.n_head) * kMaxAttnSplits * (c.head_dim + 4));
-    req(&a.o, n);
-    req(&a.ffn_mix, n);
-    req(&a.ffn_normed, n);
-    req(&a.router_logits, c.n_expert);
-    req(&a.expert_ids, c.n_expert_used);
-    req(&a.expert_weights, c.n_expert_used);
-    req(&a.gate_up, size_t(c.n_expert_used) * 2 * c.n_ff_exp);
-    req(&a.act, size_t(c.n_expert_used) * c.n_ff_exp);
-    req(&a.expert_out, size_t(c.n_expert_used) * n);
-    req(&a.ffn_out, n);
+    for (auto& p : a.normed) act(&p, n);
+    act(&a.q, q_dim);
+    act(&a.k, kv_dim);
+    act(&a.v, kv_dim);
+    act(&a.r, c.n_head * c.n_rel);
+    act(&a.gate, q_dim);
+    act(&a.sink, c.n_head);
+    act(&a.k_taps, c.n_head_kv * c.conv_len);
+    act(&a.v_taps, c.n_head_kv * c.conv_len);
+    act(&a.attn_out, q_dim);
+    req(&a.partial, size_t(c.n_head) * std::max<size_t>(kMaxAttnSplits, T) * (c.head_dim + 4));
+    act(&a.o, n);
+    act(&a.ffn_mix, n);
+    act(&a.ffn_normed, n);
+    act(&a.router_logits, c.n_expert);
+    req(&a.expert_ids, slots_t);
+    req(&a.expert_weights, slots_t);
+    req(&a.row_map, slots_t);
+    req(&a.expert_off, c.n_expert + 1);
+    req(&a.gate_up, slots_t * 2 * c.n_ff_exp);
+    req(&a.act, slots_t * c.n_ff_exp);
+    req(&a.expert_out, slots_t * n);
+    act(&a.ffn_out, n);
     req(&a.logits, c.n_vocab_padded);
 
     size_t capacity = 0;
@@ -92,9 +98,8 @@ Result<void> Inkling2Runner::Impl::allocate_runtime() {
         const uint32_t p = s < c.n_layer ? s : c.loop_start + (s - c.n_layer) % (c.loop_end - c.loop_start);
         slots[s].phys = p;
         slots[s].swa = c.is_swa[p];
-        slots[s].ring = slots[s].swa ? c.n_swa : 0;
-        const uint64_t cap = slots[s].swa ? std::min(c.n_swa, opts.max_ctx) : opts.max_ctx;
-        if (slots[s].swa && opts.max_ctx < c.n_swa) slots[s].ring = 0;
+        const uint64_t cap = slots[s].swa ? std::min<uint64_t>(uint64_t(c.n_swa) + T, opts.max_ctx) : opts.max_ctx;
+        slots[s].ring = cap < opts.max_ctx ? uint32_t(cap) : 0;
         kv_bytes += 2 * cache_bytes(cap) + conv_bytes;
     }
     kv = [device newBufferWithLength:kv_bytes
@@ -103,7 +108,7 @@ Result<void> Inkling2Runner::Impl::allocate_runtime() {
     std::memset(kv.contents, 0, kv_bytes);
     uint64_t off = 0;
     for (auto& s : slots) {
-        const uint64_t cap = s.swa ? std::min(c.n_swa, opts.max_ctx) : opts.max_ctx;
+        const uint64_t cap = s.ring ? s.ring : opts.max_ctx;
         s.k_cache = kv.gpuAddress + off;
         s.k_scale = tq ? s.k_cache + data_bytes(cap) : 0;
         off += cache_bytes(cap);
@@ -126,12 +131,13 @@ Result<void> Inkling2Runner::Impl::make_resident() {
     return ok();
 }
 
-void Inkling2Runner::Impl::encode_norm(GpuEncoder& e, std::initializer_list<kargs::NormDesc> descs, float eps) {
+void Inkling2Runner::Impl::encode_norm(GpuEncoder& e, std::initializer_list<kargs::NormDesc> descs, float eps,
+                                      uint32_t n_tok) {
     kargs::NormArgs n{};
     n.n = cfg.n_embd;
     n.eps = eps;
     for (const auto& d : descs) n.d[n.n_desc++] = d;
-    e.dispatch(Kernel::RmsNorm, n, {n.n_desc}, {kReduceThreads});
+    e.dispatch(Kernel::RmsNorm, n, {n.n_desc, n_tok}, {kReduceThreads});
 }
 
 void Inkling2Runner::Impl::encode_copy(GpuEncoder& e, gpu_ptr src, gpu_ptr dst, uint32_t n) {
@@ -139,7 +145,7 @@ void Inkling2Runner::Impl::encode_copy(GpuEncoder& e, gpu_ptr src, gpu_ptr dst, 
 }
 
 void Inkling2Runner::Impl::encode_mix(GpuEncoder& e, const PtrList& pre, gpu_ptr raw, gpu_ptr query,
-                                      uint32_t nq, const gpu_ptr* outs) {
+                                      uint32_t nq, const gpu_ptr* outs, uint32_t n_tok) {
     kargs::MixArgs m{};
     for (uint32_t i = 0; i < pre.n; ++i) m.pre[i] = pre.v[i];
     m.n_pre = pre.n;
@@ -149,34 +155,31 @@ void Inkling2Runner::Impl::encode_mix(GpuEncoder& e, const PtrList& pre, gpu_ptr
     m.n = cfg.n_embd;
     m.eps = 1e-6f;
     m.score_scale = 1.0f / std::sqrt(float(cfg.n_embd));
-    e.dispatch(Kernel::StateMix, m, {nq}, {kReduceThreads});
+    e.dispatch(Kernel::StateMix, m, {nq, n_tok}, {kReduceThreads});
 }
 
 void Inkling2Runner::Impl::encode_controls(GpuEncoder& e, const Inkling2Layer& L, uint32_t first, uint32_t count,
-                                           const gpu_ptr* cur, const gpu_ptr* msg, gpu_ptr* out) {
+                                           const gpu_ptr* cur, const gpu_ptr* msg, gpu_ptr* out, uint32_t n_tok) {
     const uint32_t n = cfg.n_embd;
     kargs::NormArgs norm{};
     norm.n = n;
     norm.eps = 1e-6f;
+    norm.y_stride = 2 * n;
     for (uint32_t j = 0; j < count; ++j) {
         norm.d[norm.n_desc++] = {cur[j], a.ctrl_norm[j], 0};
         norm.d[norm.n_desc++] = {msg[j], a.ctrl_norm[j] + n * sizeof(float), 0};
     }
-    e.dispatch(Kernel::RmsNorm, norm, {norm.n_desc}, {kReduceThreads});
+    e.dispatch(Kernel::RmsNorm, norm, {norm.n_desc, n_tok}, {kReduceThreads});
 
-    kargs::GemvDesc down[kLoopControllers];
-    kargs::GemvDesc up[2 * kLoopControllers];
+    MatList down, up;
     for (uint32_t j = 0; j < count; ++j) {
         const uint32_t k = first + j;
-        down[j] = {L.ctrl_down[k].addr, a.ctrl_norm[j], a.ctrl_down[j], 0, 0, 0, cfg.gate_rank, 2 * n,
-                        L.ctrl_down[k].type, 0, 1, 0, 0, 0};
-        up[2 * j] = {L.ctrl_gain[k].addr, a.ctrl_down[j], a.ctrl_gain[j], 0, 0, 0, n, cfg.gate_rank,
-                      L.ctrl_gain[k].type, 0, 1, 0, 0, 0};
-        up[2 * j + 1] = {L.ctrl_forget[k].addr, a.ctrl_down[j], a.ctrl_forget[j], 0, 0, 0, n, cfg.gate_rank,
-                      L.ctrl_forget[k].type, 0, 1, 0, 0, 0};
+        down.push({&L.ctrl_down[k], a.ctrl_norm[j], a.ctrl_down[j], cfg.gate_rank, 2 * n});
+        up.push({&L.ctrl_gain[k], a.ctrl_down[j], a.ctrl_gain[j], n, cfg.gate_rank});
+        up.push({&L.ctrl_forget[k], a.ctrl_down[j], a.ctrl_forget[j], n, cfg.gate_rank});
     }
-    e.gemv(down, count);
-    e.gemv(up, 2 * count);
+    encode_matmul(e, down, n_tok);
+    encode_matmul(e, up, n_tok);
 
     kargs::GatedUpdateArgs g{};
     g.n = n;
@@ -184,7 +187,34 @@ void Inkling2Runner::Impl::encode_controls(GpuEncoder& e, const Inkling2Layer& L
         g.d[j] = {cur[j], msg[j], a.ctrl_gain[j], a.ctrl_forget[j], a.ctrl_out[first == 3 ? 3 : j]};
         out[j] = a.ctrl_out[first == 3 ? 3 : j];
     }
-    e.dispatch(Kernel::GatedUpdate, g, {(n + 255) / 256, count}, {256});
+    e.dispatch(Kernel::GatedUpdate, g, {(n + 255) / 256, count, n_tok}, {256});
+}
+
+void encode_matmul(GpuEncoder& e, const MatList& mats, uint32_t n_tok) {
+    if (n_tok == 1) {
+        kargs::GemvDesc d[MatList::kMax];
+        for (uint32_t i = 0; i < mats.n; ++i) {
+            const Mat& m = mats.v[i];
+            d[i] = {m.w->addr, m.x, m.y, 0, 0, 0, m.rows, m.cols, m.w->type, 0, 1, 0, 0, 0};
+        }
+        e.gemv(d, mats.n);
+        return;
+    }
+    kargs::GemmDesc d[MatList::kMax];
+    for (uint32_t i = 0; i < mats.n; ++i) {
+        const Mat& m = mats.v[i];
+        d[i] = kargs::GemmDesc{};
+        d[i].w = m.w->addr;
+        d[i].x = m.x;
+        d[i].y = m.y;
+        d[i].rows = m.rows;
+        d[i].cols = m.cols;
+        d[i].n_tok = n_tok;
+        d[i].x_stride = m.cols;
+        d[i].y_stride = m.rows;
+        d[i].type = m.w->type;
+    }
+    e.gemm(d, mats.n);
 }
 
 }  // namespace sillycon

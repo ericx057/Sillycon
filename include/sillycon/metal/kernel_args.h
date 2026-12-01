@@ -55,6 +55,7 @@ static_assert(sizeof(GemvDesc) == 104);
 
 constexpr uint32_t kAttnPrefillBQ = 8;
 constexpr uint32_t kAttnPrefillThreads = 128;
+constexpr uint32_t kAttnPrefillMaxRel = 16;
 constexpr uint32_t kAttnPrefillHeadDims[] = {32, 64, 96, 128};
 constexpr uint32_t kKvPositionAlign = 64;
 constexpr uint32_t kGemmMaxDesc = 4;
@@ -70,6 +71,7 @@ struct GemmDesc {
     gpu_ptr bias;
     gpu_ptr row_map;
     gpu_ptr expert_off;
+    gpu_ptr mat_scale;
     uint64_t mat_stride;
     uint32_t rows;
     uint32_t cols;
@@ -86,7 +88,7 @@ struct GemmDesc {
     uint32_t n_mats;
     uint32_t _pad;
 };
-static_assert(sizeof(GemmDesc) == 112);
+static_assert(sizeof(GemmDesc) == 120);
 
 struct GemmArgs {
     uint32_t n_desc;
@@ -155,7 +157,7 @@ struct NormArgs {
     uint32_t n;
     float eps;
     uint32_t n_desc;
-    uint32_t _pad;
+    uint32_t y_stride;
     NormDesc d[kNormMaxDesc];
 };
 
@@ -180,8 +182,10 @@ struct HeadNormDesc {
     uint32_t cache_tok;
     uint32_t scale_tok;
     uint32_t ring;
+    float tau_alpha;
+    float tau_floor;
 };
-static_assert(sizeof(HeadNormDesc) == 104);
+static_assert(sizeof(HeadNormDesc) == 112);
 
 struct HeadNormArgs {
     uint32_t n_desc;
@@ -205,7 +209,8 @@ static_assert(sizeof(ConvDesc) == 64);
 
 struct ConvArgs {
     uint32_t n_desc;
-    uint32_t _pad[3];
+    uint32_t n_tok;
+    uint32_t _pad[2];
     ConvDesc d[kConvMaxDesc];
 };
 

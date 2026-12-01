@@ -128,6 +128,15 @@ constant constexpr uint FA_THREADS = FA_SG * 32;
 constant constexpr uint FA_KT_PER_SG = FA_BK / 8 / FA_SG;
 constant constexpr uint FA_ROWS_PER_SG = FA_BQ / FA_SG;
 constant constexpr uint FA_MAX_CT = FA_MAX_D / 8 / FA_SG;
+constant constexpr uint FA_MAX_REL = 16;
+
+inline float fa_rel(constant AttnArgs& a, uint dist, thread const float* cf) {
+    if (dist >= a.rel_extent) return 0.0f;
+    device const float* rt = a.rel_table + ulong(dist) * a.n_rel;
+    float b = 0.0f;
+    for (uint i = 0; i < a.n_rel; ++i) b += rt[i] * cf[i];
+    return b;
+}
 
 inline uint fa_lo(constant AttnArgs& a, uint pos) {
     return a.window && pos + 1 > a.window ? pos + 1 - a.window : a.start;
@@ -170,10 +179,16 @@ kernel void k_attn_prefill(constant AttnArgs& a [[buffer(0)]],
     #pragma unroll
     for (uint j = 0; j < FA_MAX_CT; ++j) o[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     float m[FA_ROWS_PER_SG], l[FA_ROWS_PER_SG];
+    float cf[FA_ROWS_PER_SG][FA_MAX_REL];
+    const bool rel = a.rel_coef != 0;
     #pragma unroll
     for (uint i = 0; i < FA_ROWS_PER_SG; ++i) {
         m[i] = -INFINITY;
         l[i] = 0.0f;
+        const uint r = sg * FA_ROWS_PER_SG + i;
+        for (uint j = 0; j < FA_MAX_REL; ++j) {
+            cf[i][j] = rel && r < nq && j < a.n_rel ? a.rel_coef[(ulong(q0 + r) * a.n_head + h) * a.n_rel + j] : 0.0f;
+        }
     }
 
     for (uint kb = lo & ~(FA_BK - 1); kb <= hi; kb += FA_BK) {
@@ -201,8 +216,14 @@ kernel void k_attn_prefill(constant AttnArgs& a [[buffer(0)]],
             const uint r = sg * FA_ROWS_PER_SG + i;
             const uint qpos = a.pos + q0 + r, qlo = fa_lo(a, qpos);
             const uint p0 = kb + lane, p1 = p0 + 32;
-            const float s0 = r < nq && p0 <= qpos && p0 >= qlo ? ss[r * FA_BK + lane] : -INFINITY;
-            const float s1 = r < nq && p1 <= qpos && p1 >= qlo ? ss[r * FA_BK + lane + 32] : -INFINITY;
+            const bool ok0 = r < nq && p0 <= qpos && p0 >= qlo;
+            const bool ok1 = r < nq && p1 <= qpos && p1 >= qlo;
+            float s0 = ok0 ? ss[r * FA_BK + lane] : -INFINITY;
+            float s1 = ok1 ? ss[r * FA_BK + lane + 32] : -INFINITY;
+            if (rel) {
+                if (ok0) s0 += fa_rel(a, qpos - p0, cf[i]);
+                if (ok1) s1 += fa_rel(a, qpos - p1, cf[i]);
+            }
             const float m_new = max(m[i], simd_max(max(s0, s1)));
             const bool empty = m_new == -INFINITY;
             const float corr = empty ? 1.0f : exp(m[i] - m_new);

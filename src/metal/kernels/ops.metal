@@ -8,7 +8,7 @@ struct NormArgs {
     uint n;
     float eps;
     uint n_desc;
-    uint _pad;
+    uint y_stride;
     NormDesc d[8];
 };
 
@@ -20,7 +20,7 @@ kernel void k_rmsnorm(constant NormArgs& a [[buffer(0)]],
     threadgroup float scratch[32];
     constant NormDesc& d = a.d[tg.x];
     device const float* x = d.x + ulong(tg.y) * a.n;
-    device float* y = d.y + ulong(tg.y) * a.n;
+    device float* y = d.y + ulong(tg.y) * (a.y_stride ? a.y_stride : a.n);
     float ss = 0.0f;
     for (uint i = tid; i < a.n; i += nt) ss += x[i] * x[i];
     const float scale = rsqrt(tg_sum(ss, scratch, tid, nt) / float(a.n) + a.eps);
@@ -60,6 +60,8 @@ struct HeadNormDesc {
     uint cache_tok;
     uint scale_tok;
     uint ring;
+    float tau_alpha;
+    float tau_floor;
 };
 
 struct HeadNormArgs {
@@ -99,6 +101,7 @@ kernel void k_head_norm(constant HeadNormArgs& a [[buffer(0)]],
         factor = d.mode == HN_RMS ? rsqrt(ss / float(d.head_dim) + d.param) : d.param / max(sqrt(ss), d.param);
     }
     factor *= d.post_scale;
+    if (d.tau_floor > 0.0f) factor *= 1.0f + d.tau_alpha * log(max(1.0f, float(pos + 1) / d.tau_floor));
     const uint half_rot = d.n_rot / 2;
     for (uint p = tid; p < d.head_dim / 2; p += nt) {
         uint i0 = 2 * p, i1 = 2 * p + 1;
@@ -174,7 +177,8 @@ struct ConvDesc {
 
 struct ConvArgs {
     uint n_desc;
-    uint _pad[3];
+    uint n_tok;
+    uint _pad[2];
     ConvDesc d[4];
 };
 
@@ -183,22 +187,27 @@ kernel void k_short_conv(constant ConvArgs& a [[buffer(0)]],
     constant ConvDesc& d = a.d[gid.y];
     const uint c = gid.x;
     if (c >= d.channels) return;
-    const uint L = d.len;
+    const uint L = d.len, n_tok = max(1u, a.n_tok);
+    const uint taps_stride = d.channels / d.head_dim * L;
     device float* st = d.state + ulong(c) * (L - 1);
-    float win[CONV_MAX_LEN];
+    float win[CONV_MAX_LEN], w[CONV_MAX_LEN];
     for (uint i = 0; i + 1 < L; ++i) win[i] = st[i];
-    const float cur = d.x[c];
-    win[L - 1] = cur;
-
-    float acc = 0.0f;
-    for (uint i = 0; i < L; ++i) acc += win[i] * d.w[c * L + i];
-    if (d.taps) {
-        device const float* t = d.taps + (c / d.head_dim) * L;
-        for (uint lag = 0; lag < L; ++lag) acc += win[L - 1 - lag] * t[lag];
+    for (uint i = 0; i < L; ++i) w[i] = d.w[c * L + i];
+    for (uint t = 0; t < n_tok; ++t) {
+        const ulong o = ulong(t) * d.channels + c;
+        const float cur = d.x[o];
+        win[L - 1] = cur;
+        float acc = 0.0f;
+        for (uint i = 0; i < L; ++i) acc += win[i] * w[i];
+        if (d.taps) {
+            device const float* tp = d.taps + ulong(t) * taps_stride + (c / d.head_dim) * L;
+            for (uint lag = 0; lag < L; ++lag) acc += win[L - 1 - lag] * tp[lag];
+        }
+        const float v = (cur + acc) * d.out_scale;
+        d.out[o] = d.residual ? d.residual[o] + v : v;
+        for (uint i = 0; i + 1 < L; ++i) win[i] = win[i + 1];
     }
-    for (uint i = 0; i + 1 < L; ++i) st[i] = win[i + 1];
-    const float v = (cur + acc) * d.out_scale;
-    d.out[c] = d.residual ? d.residual[c] + v : v;
+    for (uint i = 0; i + 1 < L; ++i) st[i] = win[i];
 }
 
 constant constexpr uint MIX_MAX_STATES = 8;
@@ -215,25 +224,29 @@ struct MixArgs {
 };
 
 kernel void k_state_mix(constant MixArgs& a [[buffer(0)]],
-                        uint q [[threadgroup_position_in_grid]],
-                        uint tid [[thread_position_in_threadgroup]],
-                        uint nt [[threads_per_threadgroup]],
+                        uint2 qt [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint2 nt2 [[threads_per_threadgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint NV = MIX_MAX_STATES + 1;
     threadgroup float red[32][NV];
     threadgroup float tot[NV];
+    const uint q = qt.x;
+    const uint nt = nt2.x;
+    const ulong off = ulong(qt.y) * a.n;
     device const float* query = a.query + ulong(q) * a.n;
+    device const float* raw = a.raw + off;
     const uint np = a.n_pre;
     float part[NV] = {0.0f};
     for (uint i = tid; i < a.n; i += nt) {
-        const float r = a.raw[i];
+        const float r = raw[i];
         const float qv = query[i];
         part[MIX_MAX_STATES] += r * r;
         part[np] += r * qv;
         #pragma unroll
         for (uint b = 0; b < MIX_MAX_STATES - 1; ++b) {
-            if (b < np) part[b] += a.pre[b][i] * qv;
+            if (b < np) part[b] += a.pre[b][off + i] * qv;
         }
     }
     #pragma unroll
@@ -263,12 +276,12 @@ kernel void k_state_mix(constant MixArgs& a [[buffer(0)]],
     const float inv_l = 1.0f / l;
     const float raw_w = sc[np] * raw_scale * inv_l;
     for (uint b = 0; b < np; ++b) sc[b] *= inv_l;
-    device float* out = a.out[q];
+    device float* out = a.out[q] + off;
     for (uint i = tid; i < a.n; i += nt) {
-        float v = raw_w * a.raw[i];
+        float v = raw_w * raw[i];
         #pragma unroll
         for (uint b = 0; b < MIX_MAX_STATES - 1; ++b) {
-            if (b < np) v += sc[b] * a.pre[b][i];
+            if (b < np) v += sc[b] * a.pre[b][off + i];
         }
         out[i] = v;
     }
@@ -456,12 +469,13 @@ struct GatedUpdateArgs {
 };
 
 kernel void k_gated_update(constant GatedUpdateArgs& a [[buffer(0)]],
-                           uint2 gid [[thread_position_in_grid]]) {
+                           uint3 gid [[thread_position_in_grid]]) {
     const uint i = gid.x;
     if (i >= a.n) return;
     constant GatedUpdateDesc& d = a.d[gid.y];
-    const float c = d.cur[i];
-    d.out[i] = c - precise::tanh(d.forget[i]) * c + precise::tanh(d.gain[i]) * d.msg[i];
+    const ulong o = ulong(gid.z) * a.n + i;
+    const float c = d.cur[o];
+    d.out[o] = c - precise::tanh(d.forget[o]) * c + precise::tanh(d.gain[o]) * d.msg[o];
 }
 
 struct ArgmaxArgs {

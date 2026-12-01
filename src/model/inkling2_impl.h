@@ -9,6 +9,7 @@
 #import <Metal/Metal.h>
 
 #include <array>
+#include <chrono>
 #include <memory>
 #include <vector>
 
@@ -17,12 +18,28 @@ namespace sillycon {
 using kargs::gpu_ptr;
 
 constexpr uint32_t kLoopControllers = 4;
+constexpr uint32_t kPrefillChunk = 512;
 
 struct PtrList {
     std::array<gpu_ptr, kargs::kMixMaxStates> v{};
     uint32_t n = 0;
     void push(gpu_ptr p) { v[n++] = p; }
 };
+
+struct Mat {
+    const TensorRef* w;
+    gpu_ptr x, y;
+    uint32_t rows, cols;
+};
+
+struct MatList {
+    static constexpr uint32_t kMax = 8;
+    std::array<Mat, kMax> v{};
+    uint32_t n = 0;
+    void push(const Mat& m) { v[n++] = m; }
+};
+
+void encode_matmul(GpuEncoder& e, const MatList& mats, uint32_t n_tok);
 
 struct Inkling2Layer {
     TensorRef attn_norm, q_norm, k_norm, v_norm;
@@ -45,6 +62,7 @@ struct Inkling2Acts {
     gpu_ptr mix[4], ctrl_out[4], msg[4], ctrl_norm[4], ctrl_down[4], ctrl_gain[4], ctrl_forget[4], normed[3];
     gpu_ptr q, k, v, r, gate, sink, k_taps, v_taps, attn_out, partial, o, ffn_mix, ffn_normed;
     gpu_ptr router_logits, expert_ids, expert_weights, gate_up, act, expert_out, ffn_out, logits;
+    gpu_ptr row_map, expert_off;
 };
 
 struct Inkling2Slot {
@@ -84,14 +102,22 @@ struct Inkling2Runner::Impl {
     gpu_ptr pool_addr(size_t offset) const { return pool.gpuAddress + offset; }
     uint8_t* pool_host(gpu_ptr addr) const { return static_cast<uint8_t*>(pool.contents) + (addr - pool.gpuAddress); }
 
-    void encode_layer(GpuEncoder& e, uint32_t slot, uint32_t ip, uint32_t pos, PtrList& blocks,
+    void encode_layer(GpuEncoder& e, uint32_t slot, uint32_t ip, uint32_t pos, uint32_t n_tok, PtrList& blocks,
                       const gpu_ptr* msgs);
+    void encode_attention(GpuEncoder& e, const Inkling2Slot& slot, const Inkling2Layer& L, uint32_t pos,
+                          uint32_t n_tok);
+    void encode_moe(GpuEncoder& e, const Inkling2Layer& L, uint32_t n_tok);
+    kargs::GemmDesc grouped(const TensorRef& w, const TensorRef& scale, gpu_ptr x, gpu_ptr y, uint32_t rows,
+                            uint32_t cols, uint32_t n_tok, uint32_t x_div, bool y_map) const;
     void encode_controls(GpuEncoder& e, const Inkling2Layer& L, uint32_t first, uint32_t count, const gpu_ptr* cur,
-                         const gpu_ptr* msg, gpu_ptr* out);
+                         const gpu_ptr* msg, gpu_ptr* out, uint32_t n_tok);
     void encode_mix(GpuEncoder& e, const PtrList& pre, gpu_ptr raw, gpu_ptr query, uint32_t nq,
-                    const gpu_ptr* outs);
-    void encode_norm(GpuEncoder& e, std::initializer_list<kargs::NormDesc> descs, float eps);
+                    const gpu_ptr* outs, uint32_t n_tok = 1);
+    void encode_norm(GpuEncoder& e, std::initializer_list<kargs::NormDesc> descs, float eps, uint32_t n_tok = 1);
     void encode_copy(GpuEncoder& e, gpu_ptr src, gpu_ptr dst, uint32_t n);
+    void encode_forward(GpuEncoder& e, uint32_t pos, uint32_t n_tok);
+    Result<uint32_t> finish(GpuEncoder& e, uint32_t last, std::vector<float>* logits,
+                            std::chrono::steady_clock::time_point wall0);
 };
 
 }  // namespace sillycon

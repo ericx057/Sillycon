@@ -5,6 +5,7 @@ struct GemmDesc {
     device const float* bias;
     device const uint* row_map;
     device const uint* expert_off;
+    device const float* mat_scale;
     ulong mat_stride;
     uint rows;
     uint cols;
@@ -117,6 +118,7 @@ kernel void k_gemm(constant GemmArgs& a [[buffer(0)]],
         const uint t = e / GM_BM, r = e % GM_BM;
         if (t0 + t >= n_tok || r0 + r >= d.rows) continue;
         float v = shared[e];
+        if (d.mat_scale) v *= d.mat_scale[mat];
         if (d.bias) v += d.bias[r0 + r];
         if (d.out_scale != 0.0f) v *= d.out_scale;
         const uint yi = base + t0 + t;
