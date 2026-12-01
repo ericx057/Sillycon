@@ -1,0 +1,11 @@
+build/
+.cache/
+.claude/
+.DS_Store
+*.gguf
+*.crdownload
+*.safetensors
+*.metallib
+*.logits
+*.bin
+__pycache__/

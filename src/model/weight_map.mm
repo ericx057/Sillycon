@@ -1,0 +1,94 @@
+#include "weight_map.h"
+
+#include <algorithm>
+#include <sys/mman.h>
+#include <unistd.h>
+
+namespace sillycon {
+
+namespace {
+
+struct Chunk {
+    uint64_t start;
+    uint64_t end;
+};
+
+}  // namespace
+
+Result<std::vector<id<MTLBuffer>>> map_gguf_weights(id<MTLDevice> device, const GgufFile& file) {
+    std::vector<id<MTLBuffer>> buffers;
+    const uint64_t page = uint64_t(getpagesize());
+    const uint64_t max_len = device.maxBufferLength / page * page;
+    std::vector<const GgufTensor*> sorted;
+    for (const auto& [name, t] : file.tensors()) sorted.push_back(&t);
+    std::sort(sorted.begin(), sorted.end(), [](auto* a, auto* b) { return a->file_offset < b->file_offset; });
+
+    std::vector<Chunk> chunks;
+    for (const auto* t : sorted) {
+        const uint64_t t_end = t->file_offset + t->size_bytes;
+        if (!chunks.empty() && t_end - chunks.back().start <= max_len) {
+            chunks.back().end = std::max(chunks.back().end, t_end);
+            continue;
+        }
+        const uint64_t start = t->file_offset / page * page;
+        if (t_end - start > max_len) return err("tensor larger than maxBufferLength: " + t->name);
+        chunks.push_back({start, t_end});
+    }
+
+    madvise(const_cast<uint8_t*>(file.data()), file.size(), MADV_WILLNEED);
+    const uint64_t mapped = (file.size() + page - 1) / page * page;
+    for (const auto& c : chunks) {
+        const uint64_t len = std::min((c.end - c.start + page - 1) / page * page, mapped - c.start);
+        void* ptr = const_cast<uint8_t*>(file.data()) + c.start;
+        id<MTLBuffer> b = [device newBufferWithBytesNoCopy:ptr
+                                                    length:len
+                                                   options:MTLResourceStorageModeShared |
+                                                           MTLResourceHazardTrackingModeUntracked
+                                               deallocator:nil];
+        if (!b) return err("failed to wrap weight chunk as Metal buffer");
+        buffers.push_back(b);
+    }
+
+    volatile uint8_t sink = 0;
+    for (uint64_t off = 0; off < file.size(); off += page) sink ^= file.data()[off];
+    (void)sink;
+    return buffers;
+}
+
+Result<TensorRef> bind_tensor(const GgufFile& file, const std::vector<id<MTLBuffer>>& buffers, const std::string& name,
+                              std::initializer_list<uint32_t> allowed, bool required) {
+    auto t = file.tensor(name);
+    if (!t) {
+        if (!required) return TensorRef{};
+        return t.error();
+    }
+    const GgufTensor& g = *t.value();
+    const uint32_t type = uint32_t(g.type);
+    if (std::find(allowed.begin(), allowed.end(), type) == allowed.end()) {
+        return err(name + ": unsupported tensor type " + std::to_string(type));
+    }
+    for (id<MTLBuffer> b : buffers) {
+        const uint64_t start = uint64_t(static_cast<const uint8_t*>(b.contents) - file.data());
+        if (g.file_offset >= start && g.file_offset + g.size_bytes <= start + b.length) {
+            return TensorRef{b.gpuAddress + (g.file_offset - start), type, g.dims, g.size_bytes};
+        }
+    }
+    return err(name + ": not covered by any weight buffer");
+}
+
+
+Result<id<MTLResidencySet>> make_residency(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                                          const std::vector<id<MTLBuffer>>& buffers) {
+    MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
+    d.initialCapacity = buffers.size();
+    NSError* error = nil;
+    id<MTLResidencySet> set = [device newResidencySetWithDescriptor:d error:&error];
+    if (!set) return err("failed to create residency set");
+    for (id<MTLBuffer> b : buffers) [set addAllocation:b];
+    [set commit];
+    [set requestResidency];
+    [queue addResidencySet:set];
+    return set;
+}
+
+}  // namespace sillycon

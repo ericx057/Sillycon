@@ -1,0 +1,66 @@
+#pragma once
+
+#include "sillycon/types.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace sillycon {
+
+enum class GgmlType : uint32_t {
+    F32 = 0,
+    F16 = 1,
+    Q8_0 = 8,
+    Q5_K = 13,
+    BF16 = 30,
+    MXFP4 = 39,
+    NVFP4 = 40,
+};
+
+struct GgufTensor {
+    std::string name;
+    GgmlType type = GgmlType::F32;
+    std::vector<uint64_t> dims;
+    uint64_t file_offset = 0;
+    uint64_t size_bytes = 0;
+};
+
+struct GgufValue {
+    std::vector<double> nums;
+    std::string str;
+    bool is_array = false;
+};
+
+class GgufFile {
+public:
+    ~GgufFile();
+    GgufFile(const GgufFile&) = delete;
+    GgufFile& operator=(const GgufFile&) = delete;
+
+    static Result<std::unique_ptr<GgufFile>> open(const std::string& path);
+
+    [[nodiscard]] const uint8_t* data() const { return static_cast<const uint8_t*>(map_); }
+    [[nodiscard]] size_t size() const { return size_; }
+    [[nodiscard]] const std::unordered_map<std::string, GgufTensor>& tensors() const { return tensors_; }
+
+    Result<const GgufTensor*> tensor(const std::string& name) const;
+    Result<double> num(const std::string& key) const;
+    Result<std::vector<double>> arr(const std::string& key) const;
+    Result<std::string> str(const std::string& key) const;
+    [[nodiscard]] bool has(const std::string& key) const { return kv_.count(key) != 0; }
+
+private:
+    GgufFile() = default;
+
+    void* map_ = nullptr;
+    size_t size_ = 0;
+    std::unordered_map<std::string, GgufValue> kv_;
+    std::unordered_map<std::string, GgufTensor> tensors_;
+};
+
+Result<uint64_t> ggml_tensor_bytes(GgmlType type, uint64_t n_elements);
+
+}  // namespace sillycon

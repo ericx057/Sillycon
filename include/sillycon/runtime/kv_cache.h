@@ -1,0 +1,86 @@
+#pragma once
+
+#include "sillycon/memory/first_slot_allocator.h"
+#include "sillycon/memory/jit_gc.h"
+#include "sillycon/metal/device.h"
+#include "sillycon/metal/kernels.h"
+#include "sillycon/types.h"
+
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace sillycon {
+
+struct KvCacheConfig {
+    uint32_t num_layers = 1;
+    uint32_t num_kv_heads = 4;
+    uint32_t head_dim = 64;
+    uint32_t page_size = 16;
+    uint32_t max_pages = 512;
+    DType kv_dtype = DType::FP16;
+    bool enable_prefix_cache = true;
+};
+
+struct SequenceKvState {
+    uint64_t seq_id = 0;
+    std::vector<uint32_t> block_slots;
+    std::vector<uint64_t> block_hashes;
+    uint32_t seq_len = 0;
+    uint32_t committed_blocks = 0;
+};
+
+class PagedKVCache {
+public:
+    static Result<std::unique_ptr<PagedKVCache>> create(
+        std::shared_ptr<MetalDevice> device,
+        const KvCacheConfig& config);
+
+    Result<void> create_sequence(uint64_t seq_id);
+    Result<uint32_t> match_prefix_and_allocate(uint64_t seq_id,
+                                               const std::vector<uint32_t>& prompt_tokens,
+                                               uint64_t epoch = 0);
+    Result<void> ensure_capacity(uint64_t seq_id, uint32_t new_total_tokens, uint64_t epoch = 0);
+    void commit_tokens(uint64_t seq_id, const std::vector<uint32_t>& all_tokens);
+    void rollback_sequence(uint64_t seq_id, uint32_t new_seq_len, uint64_t retire_fence);
+    void release_sequence(uint64_t seq_id, uint64_t retire_fence);
+    size_t gc_collect(uint64_t completed_fence, bool aggressive = false);
+
+    [[nodiscard]] const SequenceKvState* get_sequence(uint64_t seq_id) const;
+    [[nodiscard]] const KvCacheConfig& config() const { return cfg_; }
+    [[nodiscard]] BufferView k_pool(uint32_t layer) const { return {&k_layers_[layer], 0}; }
+    [[nodiscard]] BufferView v_pool(uint32_t layer) const { return {&v_layers_[layer], 0}; }
+    [[nodiscard]] BufferView k_scales(uint32_t layer) const;
+    [[nodiscard]] BufferView v_scales(uint32_t layer) const;
+    [[nodiscard]] uint64_t prefix_cache_hits() const { return prefix_hits_; }
+    [[nodiscard]] AllocatorStats allocator_stats() const { return slot_alloc_->stats(); }
+    [[nodiscard]] GcStats gc_stats() const { return gc_->stats(); }
+
+private:
+    PagedKVCache() = default;
+
+    static uint64_t hash_block(uint64_t parent_hash, const uint32_t* tokens, uint32_t count);
+    void decrement_slot_ref(uint32_t slot_id, uint64_t retire_fence);
+
+    KvCacheConfig cfg_;
+    std::shared_ptr<MetalDevice> device_;
+    std::unique_ptr<FirstSlotAllocator> slot_alloc_;
+    std::unique_ptr<JitGarbageCollector> gc_;
+    std::vector<MetalBuffer> k_layers_;
+    std::vector<MetalBuffer> v_layers_;
+    std::vector<MetalBuffer> k_scales_;
+    std::vector<MetalBuffer> v_scales_;
+
+    std::vector<uint32_t> slot_refcounts_;
+    std::unordered_map<uint64_t, uint32_t> prefix_hash_to_slot_;
+    std::unordered_map<uint32_t, uint64_t> slot_to_prefix_hash_;
+    std::unordered_map<uint64_t, SequenceKvState> sequences_;
+    mutable uint64_t last_seq_id_ = UINT64_MAX;
+    mutable SequenceKvState* last_seq_ptr_ = nullptr;
+    uint32_t page_shift_ = 0;
+    bool page_pow2_ = false;
+    uint64_t prefix_hits_ = 0;
+};
+
+}  // namespace sillycon

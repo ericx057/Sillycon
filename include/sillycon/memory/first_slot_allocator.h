@@ -1,0 +1,79 @@
+#pragma once
+
+#include "sillycon/metal/device.h"
+#include "sillycon/types.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+namespace sillycon {
+
+struct SlotHandle {
+    uint32_t slot_id = UINT32_MAX;
+    uint32_t slab_index = UINT32_MAX;
+    size_t byte_offset = 0;
+    size_t byte_size = 0;
+    const MetalBuffer* buffer = nullptr;
+    void* cpu_ptr = nullptr;
+
+    [[nodiscard]] bool valid() const { return slot_id != UINT32_MAX && buffer != nullptr; }
+};
+
+struct AllocatorStats {
+    size_t slot_bytes = 0;
+    size_t total_slots = 0;
+    size_t active_slots = 0;
+    size_t peak_slots = 0;
+    size_t slab_count = 0;
+    size_t purged_slabs = 0;
+    size_t resident_bytes = 0;
+    size_t budget_bytes = 0;
+    uint32_t high_water_slot = 0;
+};
+
+class FirstSlotAllocator {
+public:
+    FirstSlotAllocator(std::shared_ptr<MetalDevice> device,
+                       size_t slot_bytes,
+                       uint32_t slots_per_slab,
+                       size_t max_budget_bytes);
+
+    Result<SlotHandle> allocate_first_slot(uint64_t epoch = 0);
+    Result<std::vector<SlotHandle>> allocate_contiguous(uint32_t count, uint64_t epoch = 0);
+    bool free_slot(uint32_t slot_id, uint64_t epoch = 0);
+    size_t purge_idle_tail_slabs(uint64_t current_epoch, uint64_t grace_epochs);
+
+    [[nodiscard]] SlotHandle resolve(uint32_t slot_id) const;
+    [[nodiscard]] AllocatorStats stats() const;
+    [[nodiscard]] size_t slot_bytes() const { return slot_bytes_; }
+    [[nodiscard]] uint32_t slots_per_slab() const { return slots_per_slab_; }
+
+private:
+    struct Slab {
+        MetalBuffer buffer;
+        std::vector<uint64_t> bitmap;
+        uint32_t active_count = 0;
+        uint64_t last_active_epoch = 0;
+        bool purged = false;
+    };
+
+    Result<void> grow_slab_locked(uint64_t epoch);
+    Result<void> ensure_slab_resident_locked(Slab& slab, uint64_t epoch);
+    SlotHandle make_handle_locked(uint32_t slab_idx, uint32_t local_slot) const;
+
+    std::shared_ptr<MetalDevice> device_;
+    size_t slot_bytes_;
+    uint32_t slots_per_slab_;
+    size_t slab_bytes_;
+    size_t max_budget_bytes_;
+    size_t active_slots_ = 0;
+    size_t peak_slots_ = 0;
+    uint32_t first_nonfull_slab_ = 0;
+    std::vector<Slab> slabs_;
+    mutable std::mutex mu_;
+};
+
+}  // namespace sillycon

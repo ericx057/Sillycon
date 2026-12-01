@@ -1,0 +1,120 @@
+struct GemvDesc {
+    device const uchar* w;
+    device const float* x;
+    device float* y;
+    device const int* ids;
+    device const float* mat_scale;
+    ulong mat_stride;
+    uint rows;
+    uint cols;
+    uint type;
+    uint tile0;
+    uint n_mats;
+    uint x_stride;
+    uint y_stride;
+    uint lanes_per_row;
+    device const float* bias;
+    uint bias_stride;
+    uint accumulate;
+    float out_scale;
+    uint _pad;
+};
+
+inline void gemv_store(constant GemvDesc& d, uint mat, uint row, float s, float scale) {
+    float v = s * scale;
+    if (d.bias) v += d.bias[ulong(mat) * d.bias_stride + row];
+    if (d.out_scale != 0.0f) v *= d.out_scale;
+    device float* y = d.y + ulong(mat) * d.y_stride + row;
+    *y = d.accumulate ? *y + v : v;
+}
+
+struct GemvArgs {
+    uint n_desc;
+    uint _pad[3];
+    GemvDesc d[12];
+};
+
+constant uint FC_WTYPE [[function_constant(0)]];
+constant uint FC_ROWS [[function_constant(1)]];
+constant constexpr uint GEMV_SG = 4;
+constant constexpr uint GEMV_MAX_R = 8;
+
+kernel void k_gemv(constant GemvArgs& a [[buffer(0)]],
+                   uint tg [[threadgroup_position_in_grid]],
+                   uint sg [[simdgroup_index_in_threadgroup]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[GEMV_SG][GEMV_MAX_R];
+    uint di = 0;
+    while (di + 1 < a.n_desc && tg >= a.d[di + 1].tile0) ++di;
+    constant GemvDesc& d = a.d[di];
+    const uint lpr = d.lanes_per_row;
+    const uint tid = sg * 32 + lane;
+    const uint rows_per_tile = (GEMV_SG * 32 / lpr) * FC_ROWS;
+    const uint tiles_per_mat = (d.rows + rows_per_tile - 1) / rows_per_tile;
+    const uint local = tg - d.tile0;
+    const uint mat = local / tiles_per_mat;
+    const uint li = tid % lpr;
+    const uint row0 = (local % tiles_per_mat) * rows_per_tile + (tid / lpr) * FC_ROWS;
+    if (row0 >= d.rows) return;
+    const uint n_rows = min(FC_ROWS, d.rows - row0);
+
+    const uint w_index = d.ids ? uint(d.ids[mat]) : mat;
+    const ulong rb = row_bytes(FC_WTYPE, d.cols);
+    device const uchar* w = d.w + ulong(w_index) * d.mat_stride + ulong(row0) * rb;
+    device const float4* x = (device const float4*)(d.x + ulong(mat) * d.x_stride);
+    const uint unit = unit_elems(FC_WTYPE);
+    const uint n_units = d.cols / unit;
+
+    float acc[GEMV_MAX_R] = {0.0f};
+    for (uint u = li; u < n_units; u += lpr) {
+        float4 xv[8];
+        #pragma unroll
+        for (uint i = 0; i < unit / 4; ++i) xv[i] = x[u * (unit / 4) + i];
+        #pragma unroll
+        for (uint r = 0; r < FC_ROWS; ++r) {
+            if (r < n_rows) acc[r] += dot_unit(FC_WTYPE, w + r * rb, u, xv);
+        }
+    }
+    const float scale = d.mat_scale ? d.mat_scale[w_index] : 1.0f;
+    if (lpr <= 32) {
+        #pragma unroll
+        for (uint r = 0; r < FC_ROWS; ++r) {
+            float s = acc[r];
+            for (uint off = lpr / 2; off > 0; off >>= 1) s += simd_shuffle_xor(s, ushort(off));
+            if (li == 0 && r < n_rows) gemv_store(d, mat, row0 + r, s, scale);
+        }
+        return;
+    }
+    #pragma unroll
+    for (uint r = 0; r < FC_ROWS; ++r) {
+        const float s = simd_sum(acc[r]);
+        if (lane == 0) partial[sg][r] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (li < n_rows) {
+        const uint sg0 = (tid / lpr) * (lpr / 32);
+        float s = 0.0f;
+        for (uint k = 0; k < lpr / 32; ++k) s += partial[sg0 + k][li];
+        gemv_store(d, mat, row0 + li, s, scale);
+    }
+}
+
+struct GetRowArgs {
+    device const uchar* table;
+    device const int* index;
+    device float* out;
+    uint type;
+    uint cols;
+    float scale;
+};
+
+kernel void k_get_row(constant GetRowArgs& a [[buffer(0)]],
+                      uint c [[thread_position_in_grid]]) {
+    if (c >= a.cols / 16) return;
+    device const uchar* row = a.table + ulong(a.index[0]) * row_bytes(a.type, a.cols);
+    float4 v[4];
+    load16(a.type, row, c, v);
+    device float4* o = (device float4*)(a.out + c * 16);
+    const float s = a.scale != 0.0f ? a.scale : 1.0f;
+    for (uint i = 0; i < 4; ++i) o[i] = v[i] * s;
+}

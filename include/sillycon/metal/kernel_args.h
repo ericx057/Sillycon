@@ -1,0 +1,237 @@
+#pragma once
+
+#include <cstdint>
+
+namespace sillycon::kargs {
+
+using gpu_ptr = uint64_t;
+
+constexpr uint32_t kGemvMaxDesc = 12;
+constexpr uint32_t kGemvSimdgroups = 4;
+constexpr uint32_t kGemvMaxRows = 8;
+constexpr uint32_t kGemvThreads = 128;
+constexpr uint32_t kNormMaxDesc = 8;
+constexpr uint32_t kHeadNormMaxDesc = 6;
+constexpr uint32_t kConvMaxDesc = 4;
+constexpr uint32_t kConvMaxLen = 8;
+constexpr uint32_t kMixMaxStates = 8;
+constexpr uint32_t kMixMaxQueries = 4;
+constexpr uint32_t kGatedMaxDesc = 4;
+constexpr uint32_t kAttnMaxHeadDim = 512;
+constexpr uint32_t kAttnThreads = 128;
+constexpr uint32_t kRouterMaxExperts = 1024;
+constexpr uint32_t kRouterMaxK = 64;
+
+enum WeightType : uint32_t { W_F32 = 0, W_F16 = 1, W_Q8_0 = 8, W_Q5_K = 13, W_BF16 = 30, W_MXFP4 = 39, W_NVFP4 = 40 };
+constexpr WeightType kWeightTypes[] = {W_F32, W_F16, W_Q8_0, W_Q5_K, W_BF16, W_MXFP4, W_NVFP4};
+enum HeadNormMode : uint32_t { HN_L2_CLIP = 0, HN_RMS = 1, HN_NONE = 2 };
+enum KvQuant : uint32_t { KVQ_NONE = 0, KVQ_ROTATE = 1, KVQ_TQ4 = 2 };
+enum RopeStyle : uint32_t { ROPE_NONE = 0, ROPE_NORMAL = 1, ROPE_NEOX = 2 };
+enum GatingMode : uint32_t { GATE_SOFTMAX = 0, GATE_SIGMOID = 1 };
+enum GluOp : uint32_t { GLU_SWIGLU = 0, GLU_GEGLU = 1, GLU_SITU = 2 };
+
+struct GemvDesc {
+    gpu_ptr w;
+    gpu_ptr x;
+    gpu_ptr y;
+    gpu_ptr ids;
+    gpu_ptr mat_scale;
+    uint64_t mat_stride;
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t type;
+    uint32_t tile0;
+    uint32_t n_mats;
+    uint32_t x_stride;
+    uint32_t y_stride;
+    uint32_t lanes_per_row;
+    gpu_ptr bias;
+    uint32_t bias_stride;
+    uint32_t accumulate;
+    float out_scale;
+    uint32_t _pad;
+};
+static_assert(sizeof(GemvDesc) == 104);
+
+struct GemvArgs {
+    uint32_t n_desc;
+    uint32_t _pad[3];
+    GemvDesc d[kGemvMaxDesc];
+};
+
+struct GetRowArgs {
+    gpu_ptr table;
+    gpu_ptr index;
+    gpu_ptr out;
+    uint32_t type;
+    uint32_t cols;
+    float scale;
+};
+
+struct AttnArgs {
+    gpu_ptr q;
+    gpu_ptr k_cache;
+    gpu_ptr v_cache;
+    gpu_ptr partial;
+    gpu_ptr rel_table;
+    gpu_ptr rel_coef;
+    uint32_t n_head;
+    uint32_t n_head_kv;
+    uint32_t head_dim;
+    uint32_t pos;
+    uint32_t start;
+    uint32_t ring;
+    uint32_t n_split;
+    uint32_t n_rel;
+    uint32_t rel_extent;
+    float scale;
+    gpu_ptr k_scale;
+    gpu_ptr v_scale;
+    uint32_t kv_quant;
+    uint32_t _pad;
+};
+
+struct AttnReduceArgs {
+    gpu_ptr partial;
+    gpu_ptr sink;
+    gpu_ptr gate;
+    gpu_ptr out;
+    uint32_t head_dim;
+    uint32_t n_split;
+    uint32_t kv_quant;
+    uint32_t _pad;
+};
+
+struct NormDesc {
+    gpu_ptr x;
+    gpu_ptr y;
+    gpu_ptr w;
+};
+
+struct NormArgs {
+    uint32_t n;
+    float eps;
+    uint32_t n_desc;
+    uint32_t _pad;
+    NormDesc d[kNormMaxDesc];
+};
+
+struct HeadNormDesc {
+    gpu_ptr x;
+    gpu_ptr elem_scale;
+    gpu_ptr cache;
+    uint32_t head0;
+    uint32_t head_dim;
+    uint32_t mode;
+    float param;
+    float post_scale;
+    uint32_t pos;
+    gpu_ptr weight;
+    gpu_ptr rope_freqs;
+    uint32_t n_rot;
+    float rope_base;
+    uint32_t rope_style;
+    uint32_t tq;
+    gpu_ptr cache_scale;
+};
+static_assert(sizeof(HeadNormDesc) == 88);
+
+struct HeadNormArgs {
+    uint32_t n_desc;
+    uint32_t _pad[3];
+    HeadNormDesc d[kHeadNormMaxDesc];
+};
+
+struct ConvDesc {
+    gpu_ptr x;
+    gpu_ptr w;
+    gpu_ptr state;
+    gpu_ptr taps;
+    gpu_ptr residual;
+    gpu_ptr out;
+    uint32_t channels;
+    uint32_t len;
+    uint32_t head_dim;
+    float out_scale;
+};
+static_assert(sizeof(ConvDesc) == 64);
+
+struct ConvArgs {
+    uint32_t n_desc;
+    uint32_t _pad[3];
+    ConvDesc d[kConvMaxDesc];
+};
+
+struct MixArgs {
+    gpu_ptr pre[kMixMaxStates - 1];
+    gpu_ptr raw;
+    gpu_ptr query;
+    gpu_ptr out[kMixMaxQueries];
+    uint32_t n_pre;
+    uint32_t n;
+    float eps;
+    float score_scale;
+};
+
+struct RouterArgs {
+    gpu_ptr logits;
+    gpu_ptr sel_bias;
+    gpu_ptr ids;
+    gpu_ptr weights;
+    uint32_t n_expert;
+    uint32_t k;
+    uint32_t mode;
+    uint32_t normalize;
+    float scale;
+    float norm_eps;
+};
+
+struct GluArgs {
+    gpu_ptr gate;
+    gpu_ptr up;
+    gpu_ptr out;
+    uint32_t n;
+    uint32_t in_stride;
+    uint32_t op;
+    float alpha;
+    float beta;
+};
+
+struct WeightedSumArgs {
+    gpu_ptr y;
+    gpu_ptr weights;
+    gpu_ptr out;
+    uint32_t n;
+    uint32_t n_mats;
+    gpu_ptr residual;
+    float scale;
+    uint32_t _pad;
+};
+
+struct GatedUpdateDesc {
+    gpu_ptr cur;
+    gpu_ptr msg;
+    gpu_ptr gain;
+    gpu_ptr forget;
+    gpu_ptr out;
+};
+
+struct GatedUpdateArgs {
+    uint32_t n;
+    uint32_t _pad[3];
+    GatedUpdateDesc d[kGatedMaxDesc];
+};
+
+struct ArgmaxArgs {
+    gpu_ptr x;
+    gpu_ptr out;
+    uint32_t n;
+};
+
+struct CopyArgs {
+    gpu_ptr x;
+    gpu_ptr y;
+    uint32_t n;
+};
+
+}  // namespace sillycon::kargs
