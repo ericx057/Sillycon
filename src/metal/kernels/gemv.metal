@@ -42,14 +42,15 @@ constant constexpr uint GEMV_MAX_R = 8;
 kernel void k_gemv(constant GemvArgs& a [[buffer(0)]],
                    uint tg [[threadgroup_position_in_grid]],
                    uint sg [[simdgroup_index_in_threadgroup]],
-                   uint lane [[thread_index_in_simdgroup]]) {
+                   uint lane [[thread_index_in_simdgroup]],
+                   uint nt [[threads_per_threadgroup]]) {
     threadgroup float partial[GEMV_SG][GEMV_MAX_R];
     uint di = 0;
     while (di + 1 < a.n_desc && tg >= a.d[di + 1].tile0) ++di;
     constant GemvDesc& d = a.d[di];
     const uint lpr = d.lanes_per_row;
     const uint tid = sg * 32 + lane;
-    const uint rows_per_tile = (GEMV_SG * 32 / lpr) * FC_ROWS;
+    const uint rows_per_tile = (nt / lpr) * FC_ROWS;
     const uint tiles_per_mat = (d.rows + rows_per_tile - 1) / rows_per_tile;
     const uint local = tg - d.tile0;
     const uint mat = local / tiles_per_mat;
@@ -66,17 +67,37 @@ kernel void k_gemv(constant GemvArgs& a [[buffer(0)]],
     const uint n_units = d.cols / unit;
 
     float acc[GEMV_MAX_R] = {0.0f};
-    for (uint u = li; u < n_units; u += lpr) {
-        float4 xv[8];
-        #pragma unroll
-        for (uint i = 0; i < unit / 4; ++i) xv[i] = x[u * (unit / 4) + i];
-        #pragma unroll
-        for (uint r = 0; r < FC_ROWS; ++r) {
-            if (r < n_rows) acc[r] += dot_unit(FC_WTYPE, w + r * rb, u, xv);
+    if (n_rows == FC_ROWS) {
+        for (uint u = li; u < n_units; u += lpr) {
+            float4 xv[8];
+            #pragma unroll
+            for (uint i = 0; i < unit / 4; ++i) xv[i] = x[u * (unit / 4) + i];
+            #pragma unroll
+            for (uint r = 0; r < FC_ROWS; ++r) {
+                acc[r] += dot_unit(FC_WTYPE, w + r * rb, u, xv);
+            }
+        }
+    } else {
+        for (uint u = li; u < n_units; u += lpr) {
+            float4 xv[8];
+            #pragma unroll
+            for (uint i = 0; i < unit / 4; ++i) xv[i] = x[u * (unit / 4) + i];
+            #pragma unroll
+            for (uint r = 0; r < FC_ROWS; ++r) {
+                if (r < n_rows) acc[r] += dot_unit(FC_WTYPE, w + r * rb, u, xv);
+            }
         }
     }
     const float scale = d.mat_scale ? d.mat_scale[w_index] : 1.0f;
-    if (lpr <= 32) {
+    if (lpr == 32) {
+        #pragma unroll
+        for (uint r = 0; r < FC_ROWS; ++r) {
+            const float s = simd_sum(acc[r]);
+            if (lane == 0 && r < n_rows) gemv_store(d, mat, row0 + r, s, scale);
+        }
+        return;
+    }
+    if (lpr < 32) {
         #pragma unroll
         for (uint r = 0; r < FC_ROWS; ++r) {
             float s = acc[r];

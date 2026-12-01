@@ -53,7 +53,7 @@ struct GemvDesc {
 };
 static_assert(sizeof(GemvDesc) == 104);
 
-constexpr uint32_t kAttnPrefillBQ = 8;
+constexpr uint32_t kAttnPrefillBQ = 32;
 constexpr uint32_t kAttnPrefillThreads = 128;
 constexpr uint32_t kAttnPrefillMaxRel = 16;
 constexpr uint32_t kAttnPrefillHeadDims[] = {32, 64, 96, 128};
@@ -61,8 +61,10 @@ constexpr uint32_t kKvPositionAlign = 64;
 constexpr uint32_t kGemmMaxDesc = 4;
 constexpr uint32_t kGemmBM = 64;
 constexpr uint32_t kGemmBN = 64;
+constexpr uint32_t kGemmBN32 = 32;
 constexpr uint32_t kGemmBK = 32;
 constexpr uint32_t kGemmThreads = 256;
+constexpr uint32_t kGemmThreads32 = 128;
 
 struct GemmDesc {
     gpu_ptr w;
@@ -87,8 +89,9 @@ struct GemmDesc {
     uint32_t y_map;
     uint32_t n_mats;
     uint32_t _pad;
+    gpu_ptr moe_tiles;
 };
-static_assert(sizeof(GemmDesc) == 120);
+static_assert(sizeof(GemmDesc) == 128);
 
 struct GemmArgs {
     uint32_t n_desc;
@@ -132,8 +135,11 @@ struct AttnArgs {
     gpu_ptr v_scale;
     uint32_t kv_quant;
     uint32_t window;
-    uint32_t n_tok;
-    uint32_t _pad;
+    uint32_t n_tok = 0;
+    uint32_t _pad = 0;
+    gpu_ptr sink = 0;
+    gpu_ptr gate = 0;
+    gpu_ptr out = 0;
 };
 
 struct AttnReduceArgs {
@@ -255,6 +261,12 @@ struct MoeGroupArgs {
     gpu_ptr row_map;
     uint32_t n_slots;
     uint32_t n_expert;
+    gpu_ptr tiles = 0;
+    gpu_ptr indirect = 0;
+    uint32_t tile_bn = 0;
+    uint32_t row_tiles0 = 0;
+    uint32_t row_tiles1 = 0;
+    uint32_t _pad = 0;
 };
 
 struct WeightedSumArgs {

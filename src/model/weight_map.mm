@@ -1,6 +1,8 @@
 #include "weight_map.h"
 
 #include <algorithm>
+#include <atomic>
+#include <dispatch/dispatch.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -49,9 +51,27 @@ Result<std::vector<id<MTLBuffer>>> map_gguf_weights(id<MTLDevice> device, const 
         buffers.push_back(b);
     }
 
-    volatile uint8_t sink = 0;
-    for (uint64_t off = 0; off < file.size(); off += page) sink ^= file.data()[off];
-    (void)sink;
+    const uint8_t* base = file.data();
+    const uint64_t total_size = file.size();
+    constexpr uint64_t kParallelThreshold = 4ull << 20;
+    if (total_size >= kParallelThreshold) {
+        const size_t n_stripes = 8;
+        const uint64_t stripe = ((total_size + n_stripes - 1) / n_stripes + page - 1) / page * page;
+        std::atomic<uint8_t> acc{0};
+        std::atomic<uint8_t>* acc_ptr = &acc;
+        dispatch_apply(n_stripes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t s) {
+            const uint64_t beg = uint64_t(s) * stripe;
+            const uint64_t end = std::min(total_size, beg + stripe);
+            uint8_t local = 0;
+            for (uint64_t off = beg; off < end; off += page) local ^= base[off];
+            acc_ptr->fetch_xor(local, std::memory_order_relaxed);
+        });
+        (void)acc.load(std::memory_order_relaxed);
+    } else {
+        volatile uint8_t sink = 0;
+        for (uint64_t off = 0; off < total_size; off += page) sink ^= base[off];
+        (void)sink;
+    }
     return buffers;
 }
 

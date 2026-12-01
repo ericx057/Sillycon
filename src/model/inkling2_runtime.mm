@@ -11,6 +11,7 @@ namespace {
 constexpr size_t kPoolAlign = 256;
 constexpr uint32_t kMaxAttnSplits = 32;
 constexpr uint32_t kReduceThreads = 1024;
+constexpr uint32_t kNormThreads = 256;
 
 }  // namespace
 
@@ -64,6 +65,8 @@ Result<void> Inkling2Runner::Impl::allocate_runtime() {
     req(&a.expert_weights, slots_t);
     req(&a.row_map, slots_t);
     req(&a.expert_off, c.n_expert + 1);
+    req(&a.moe_tiles, slots_t / kargs::kGemmBN32 + c.n_expert + 1);
+    req(&a.moe_indirect, 6);
     req(&a.gate_up, slots_t * 2 * c.n_ff_exp);
     req(&a.act, slots_t * c.n_ff_exp);
     req(&a.expert_out, slots_t * n);
@@ -75,7 +78,6 @@ Result<void> Inkling2Runner::Impl::allocate_runtime() {
     pool = [device newBufferWithLength:capacity
                                options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     if (!pool) return err("failed to reserve activation pool");
-    std::memset(pool.contents, 0, capacity);
 
     allocator = std::make_unique<PoolAllocator>(capacity, kPoolAlign, opts.fit_policy);
     for (const auto& r : requests) {
@@ -105,7 +107,6 @@ Result<void> Inkling2Runner::Impl::allocate_runtime() {
     kv = [device newBufferWithLength:kv_bytes
                              options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     if (!kv) return err("failed to reserve KV cache");
-    std::memset(kv.contents, 0, kv_bytes);
     uint64_t off = 0;
     for (auto& s : slots) {
         const uint64_t cap = s.ring ? s.ring : opts.max_ctx;
@@ -137,11 +138,13 @@ void Inkling2Runner::Impl::encode_norm(GpuEncoder& e, std::initializer_list<karg
     n.n = cfg.n_embd;
     n.eps = eps;
     for (const auto& d : descs) n.d[n.n_desc++] = d;
-    e.dispatch(Kernel::RmsNorm, n, {n.n_desc, n_tok}, {kReduceThreads});
+    const size_t len = offsetof(kargs::NormArgs, d) + n.n_desc * sizeof(kargs::NormDesc);
+    e.dispatch_raw(Kernel::RmsNorm, &n, len, {n.n_desc, n_tok}, {kNormThreads});
 }
 
 void Inkling2Runner::Impl::encode_copy(GpuEncoder& e, gpu_ptr src, gpu_ptr dst, uint32_t n) {
-    e.dispatch(Kernel::Copy, kargs::CopyArgs{src, dst, n}, {(n + 255) / 256}, {256});
+    const uint32_t items = (n & 3u) == 0u ? (n >> 2) : n;
+    e.dispatch(Kernel::Copy, kargs::CopyArgs{src, dst, n}, {(items + 255) / 256}, {256});
 }
 
 void Inkling2Runner::Impl::encode_mix(GpuEncoder& e, const PtrList& pre, gpu_ptr raw, gpu_ptr query,
@@ -169,7 +172,8 @@ void Inkling2Runner::Impl::encode_controls(GpuEncoder& e, const Inkling2Layer& L
         norm.d[norm.n_desc++] = {cur[j], a.ctrl_norm[j], 0};
         norm.d[norm.n_desc++] = {msg[j], a.ctrl_norm[j] + n * sizeof(float), 0};
     }
-    e.dispatch(Kernel::RmsNorm, norm, {norm.n_desc, n_tok}, {kReduceThreads});
+    const size_t norm_len = offsetof(kargs::NormArgs, d) + norm.n_desc * sizeof(kargs::NormDesc);
+    e.dispatch_raw(Kernel::RmsNorm, &norm, norm_len, {norm.n_desc, n_tok}, {kNormThreads});
 
     MatList down, up;
     for (uint32_t j = 0; j < count; ++j) {
@@ -187,7 +191,8 @@ void Inkling2Runner::Impl::encode_controls(GpuEncoder& e, const Inkling2Layer& L
         g.d[j] = {cur[j], msg[j], a.ctrl_gain[j], a.ctrl_forget[j], a.ctrl_out[first == 3 ? 3 : j]};
         out[j] = a.ctrl_out[first == 3 ? 3 : j];
     }
-    e.dispatch(Kernel::GatedUpdate, g, {(n + 255) / 256, count, n_tok}, {256});
+    const size_t gated_len = offsetof(kargs::GatedUpdateArgs, d) + count * sizeof(kargs::GatedUpdateDesc);
+    e.dispatch_raw(Kernel::GatedUpdate, &g, gated_len, {(n + 255) / 256, count, n_tok}, {256});
 }
 
 void encode_matmul(GpuEncoder& e, const MatList& mats, uint32_t n_tok) {

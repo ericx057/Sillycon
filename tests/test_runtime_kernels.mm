@@ -468,4 +468,154 @@ TEST_CASE(router_softmax_topk_normalized) {
     REQUIRE_NEAR(host(wb)[2], e15 / sum, 1e-5);
 }
 
+TEST_CASE(router_large_expert_count_multi_simdgroup) {
+    Gpu g;
+    std::mt19937 rng(42);
+    const uint32_t n_expert = 128, k = 8;
+    const auto logits = random_floats(rng, n_expert);
+    id<MTLBuffer> lb = g.buffer(logits), ib = g.buffer(std::vector<int32_t>(k)), wb = g.buffer(std::vector<float>(k));
+    const kargs::RouterArgs ra{lb.gpuAddress, 0, ib.gpuAddress, wb.gpuAddress, n_expert, k,
+                               kargs::GATE_SOFTMAX, 1, 1.0f, 0.0f};
+    g.run([&](GpuEncoder& e) { e.dispatch(Kernel::Router, ra, {1}, {128}); });
+    std::vector<uint32_t> order(n_expert);
+    for (uint32_t i = 0; i < n_expert; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        return logits[a] != logits[b] ? logits[a] > logits[b] : a < b;
+    });
+    const int32_t* ids = static_cast<const int32_t*>(ib.contents);
+    double mx = logits[order[0]], denom = 0.0, top_sum = 0.0;
+    for (float v : logits) denom += std::exp(double(v) - mx);
+    for (uint32_t i = 0; i < k; ++i) {
+        REQUIRE(uint32_t(ids[i]) == order[i]);
+        top_sum += std::exp(double(logits[order[i]]) - mx) / denom;
+    }
+    for (uint32_t i = 0; i < k; ++i) {
+        const double expected = (std::exp(double(logits[order[i]]) - mx) / denom) / top_sum;
+        REQUIRE_NEAR(host(wb)[i], expected, 1e-5);
+    }
+}
+
+TEST_CASE(attn_prefill_fused_and_decode_gqa_match_reference) {
+    for (uint32_t hd : {64u, 128u}) {
+        Gpu g;
+        std::mt19937 rng(100 + hd);
+        const uint32_t n_head = 8, n_kv = 2, T = 45, kv_dim = n_kv * hd;
+        const auto q = random_floats(rng, size_t(T) * n_head * hd);
+        const auto kf = random_floats(rng, size_t(T) * kv_dim);
+        const auto vf = random_floats(rng, size_t(T) * kv_dim);
+        std::vector<__fp16> kh(kf.size()), vh(vf.size());
+        for (size_t i = 0; i < kf.size(); ++i) { kh[i] = __fp16(kf[i]); vh[i] = __fp16(vf[i]); }
+        id<MTLBuffer> qb = g.buffer(q), kb = g.buffer(kh), vb = g.buffer(vh);
+        id<MTLBuffer> part = g.buffer(std::vector<float>(size_t(T) * n_head * (hd + 4)));
+        id<MTLBuffer> out_pre = g.buffer(std::vector<float>(size_t(T) * n_head * hd));
+        id<MTLBuffer> out_dec = g.buffer(std::vector<float>(size_t(n_head) * hd));
+        const float scale = 1.0f / std::sqrt(float(hd));
+
+        void* fp = g.lib->attn_prefill_pipeline(hd);
+        REQUIRE(fp != nullptr);
+        kargs::AttnArgs at_pre{qb.gpuAddress, kb.gpuAddress, vb.gpuAddress, part.gpuAddress, 0, 0, n_head, n_kv, hd,
+                               0, 0, 0, 1, 0, 0, scale, 0, 0, 0, 0, T, 0, 0, 0, out_pre.gpuAddress};
+        const uint32_t last_pos = T - 1, n_split = 2;
+        kargs::AttnArgs at_dec{qb.gpuAddress + uint64_t(last_pos) * n_head * hd * sizeof(float), kb.gpuAddress,
+                               vb.gpuAddress, part.gpuAddress, 0, 0, n_head, n_kv, hd, last_pos, 0, 0, n_split, 0, 0,
+                               scale, 0, 0, 0, 0, 1, 0, 0, 0, 0};
+        kargs::AttnReduceArgs ar{part.gpuAddress, 0, 0, out_dec.gpuAddress, hd, n_split, 0, 0};
+        g.run([&](GpuEncoder& e) {
+            e.dispatch_pipeline(fp, &at_pre, sizeof(at_pre), {(T + kargs::kAttnPrefillBQ - 1) / kargs::kAttnPrefillBQ, n_head},
+                                {kargs::kAttnPrefillThreads}, true, KernelLibrary::attn_prefill_tg_bytes(hd));
+            e.dispatch(Kernel::AttnDecodeGqa, at_dec, {n_kv, n_split}, {kargs::kAttnThreads});
+            e.dispatch(Kernel::AttnReduce, ar, {n_head}, {hd});
+        });
+
+        for (uint32_t t : {0u, 17u, T - 1}) {
+            for (uint32_t h = 0; h < n_head; ++h) {
+                const uint32_t kvh = h / (n_head / n_kv);
+                std::vector<double> scores(t + 1);
+                double mx = -1e30, sum = 0.0;
+                for (uint32_t p = 0; p <= t; ++p) {
+                    double s = 0.0;
+                    for (uint32_t d = 0; d < hd; ++d) {
+                        s += double(q[(size_t(t) * n_head + h) * hd + d]) * double(float(kh[size_t(p) * kv_dim + kvh * hd + d]));
+                    }
+                    scores[p] = s * scale;
+                    mx = std::max(mx, scores[p]);
+                }
+                for (auto& sc : scores) sum += (sc = std::exp(sc - mx));
+                for (uint32_t d = 0; d < hd; ++d) {
+                    double ref = 0.0;
+                    for (uint32_t p = 0; p <= t; ++p) {
+                        ref += (scores[p] / sum) * double(float(vh[size_t(p) * kv_dim + kvh * hd + d]));
+                    }
+                    REQUIRE_NEAR(host(out_pre)[(size_t(t) * n_head + h) * hd + d], ref, 2e-3);
+                    if (t == last_pos) {
+                        REQUIRE_NEAR(host(out_dec)[size_t(h) * hd + d], ref, 2e-3);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE(moe_indirect_compact_grouped_gemm_bn32_and_bn64) {
+    for (uint32_t bn : {kargs::kGemmBN32, kargs::kGemmBN}) {
+        Gpu g;
+        std::mt19937 rng(77 + bn);
+        const uint32_t n_expert = 64, k = 4, n_tok = 90, rows = 96, cols = 64, slots = n_tok * k;
+        std::vector<float> deq;
+        const auto w = random_mxfp4(rng, n_expert * rows, cols, deq);
+        std::vector<int32_t> ids(slots);
+        for (uint32_t t = 0; t < n_tok; ++t) {
+            for (uint32_t j = 0; j < k; ++j) ids[t * k + j] = int32_t(((t * 7 + j * 13) % (n_expert - 5)));
+        }
+        const auto x = random_floats(rng, size_t(n_tok) * cols);
+        id<MTLBuffer> wb = g.buffer(w), xb = g.buffer(x), ib = g.buffer(ids);
+        id<MTLBuffer> ob = g.buffer(std::vector<uint32_t>(n_expert + 1));
+        id<MTLBuffer> mb = g.buffer(std::vector<uint32_t>(slots));
+        id<MTLBuffer> tb = g.buffer(std::vector<uint32_t>(slots / bn + n_expert + 1));
+        id<MTLBuffer> ind = g.buffer(std::vector<uint32_t>(6));
+        id<MTLBuffer> yb = g.buffer(std::vector<float>(size_t(slots) * rows));
+        const uint32_t rt = (rows + kargs::kGemmBM - 1) / kargs::kGemmBM;
+        kargs::GemmDesc gd{};
+        gd.w = wb.gpuAddress;
+        gd.x = xb.gpuAddress;
+        gd.y = yb.gpuAddress;
+        gd.row_map = mb.gpuAddress;
+        gd.expert_off = ob.gpuAddress;
+        gd.moe_tiles = tb.gpuAddress;
+        gd.mat_stride = w.size() / n_expert;
+        gd.n_mats = n_expert;
+        gd.rows = rows;
+        gd.cols = cols;
+        gd.n_tok = n_tok;
+        gd.x_stride = cols;
+        gd.y_stride = rows;
+        gd.type = kargs::W_MXFP4;
+        gd.x_div = k;
+        g.run([&](GpuEncoder& e) {
+            e.dispatch(Kernel::MoeGroup,
+                       kargs::MoeGroupArgs{ib.gpuAddress, ob.gpuAddress, mb.gpuAddress, slots, n_expert,
+                                           tb.gpuAddress, ind.gpuAddress, bn, rt, rt, 0},
+                       {1}, {256});
+            e.gemm_indirect({gd}, (__bridge void*)ind, 0, bn);
+        });
+        const auto* off = static_cast<const uint32_t*>(ob.contents);
+        const auto* map = static_cast<const uint32_t*>(mb.contents);
+        REQUIRE(off[0] == 0 && off[n_expert] == slots);
+        for (uint32_t e = 0; e < n_expert; ++e) {
+            for (uint32_t i = off[e]; i < off[e + 1]; ++i) {
+                const uint32_t s = map[i];
+                REQUIRE(uint32_t(ids[s]) == e);
+                for (uint32_t r = 0; r < rows; ++r) {
+                    const float* wr = deq.data() + (size_t(e) * rows + r) * cols;
+                    double ref = 0.0;
+                    for (uint32_t c = 0; c < cols; ++c) {
+                        ref += double(float(__fp16(wr[c]))) * double(float(__fp16(x[size_t(s / k) * cols + c])));
+                    }
+                    REQUIRE_NEAR(host(yb)[size_t(i) * rows + r], ref, 1e-4 * (1 + std::fabs(ref)));
+                }
+            }
+        }
+    }
+}
+
 int main() { return sillycon::test::run_all(); }

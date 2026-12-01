@@ -21,7 +21,7 @@ constexpr uint32_t kMaxAttnSplits = 32;
 constexpr uint32_t kPositionsPerSplit = 64;
 constexpr uint32_t kLayersPerSubmit = 8;
 constexpr uint32_t kReduceThreads = 1024;
-constexpr uint32_t kHeadThreads = 128;
+constexpr uint32_t kNormThreads = 256;
 constexpr uint32_t kEltThreads = 256;
 constexpr uint32_t kPrefillChunk = 512;
 constexpr uint32_t kMinAttnGroups = 256;
@@ -45,6 +45,7 @@ struct DecoderLayer {
 struct DecoderActs {
     gpu_ptr x, normed, q, k, v, attn_out, partial, gate, up, act;
     gpu_ptr router_logits, expert_ids, expert_weights, expert_out, row_map, expert_off, logits, token, argmax;
+    gpu_ptr rope_inv_freq, moe_tiles, moe_indirect;
 };
 
 struct DecoderRunner::Impl {
@@ -179,18 +180,34 @@ Result<void> DecoderRunner::Impl::allocate_runtime() {
         {&a.logits, c.n_vocab},
         {&a.token, T},
         {&a.argmax, 1},
+        {&a.rope_inv_freq, std::max<size_t>(1, c.n_rot / 2)},
+        {&a.moe_tiles, slots / kargs::kGemmBN32 + std::max<size_t>(1, c.n_expert) + 1},
+        {&a.moe_indirect, 6},
     };
     size_t capacity = 0;
     for (const auto& r : requests) capacity += (r.second * sizeof(float) + kPoolAlign - 1) / kPoolAlign * kPoolAlign;
     pool = [device newBufferWithLength:capacity
                                options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     if (!pool) return err("failed to reserve activation pool");
-    std::memset(pool.contents, 0, capacity);
     allocator = std::make_unique<PoolAllocator>(capacity, kPoolAlign, opts.fit_policy);
     for (const auto& r : requests) {
         auto off = allocator->alloc(r.second * sizeof(float));
         if (!off) return off.error();
         *r.first = pool_addr(off.value());
+    }
+    if (c.n_rot > 0) {
+        float* inv = reinterpret_cast<float*>(pool_host(a.rope_inv_freq));
+        const float* rf = nullptr;
+        if (rope_freqs.addr) {
+            auto tf = file->tensor("rope_freqs.weight");
+            if (tf) rf = reinterpret_cast<const float*>(file->data() + tf.value()->file_offset);
+        }
+        const uint32_t half_rot = c.n_rot / 2;
+        for (uint32_t p = 0; p < half_rot; ++p) {
+            double freq = std::pow(double(c.rope_base), -2.0 * double(p) / double(c.n_rot));
+            if (rf) freq /= double(rf[p]);
+            inv[p] = float(freq);
+        }
     }
 
     tq = opts.kv_cache == KvCacheType::TQ4;
@@ -202,7 +219,6 @@ Result<void> DecoderRunner::Impl::allocate_runtime() {
     kv = [device newBufferWithLength:2 * layer_bytes * c.n_layer
                              options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     if (!kv) return err("failed to reserve KV cache");
-    std::memset(kv.contents, 0, kv.length);
     k_cache.resize(c.n_layer);
     v_cache.resize(c.n_layer);
     k_scale.resize(c.n_layer);
@@ -259,6 +275,7 @@ kargs::GemmDesc DecoderRunner::Impl::grouped(const TensorRef& w, gpu_ptr x, gpu_
     d.n_mats = cfg.n_expert;
     d.x_div = x_div;
     d.y_map = y_map;
+    d.moe_tiles = a.moe_tiles;
     return d;
 }
 
@@ -287,9 +304,9 @@ kargs::HeadNormDesc DecoderRunner::Impl::head(gpu_ptr x, uint32_t head0, const T
     d.pos = pos;
     if (rope) {
         d.rope_style = cfg.rope_style;
-        d.rope_freqs = rope_freqs.addr;
+        d.rope_freqs = a.rope_inv_freq;
         d.n_rot = cfg.n_rot;
-        d.rope_base = cfg.rope_base;
+        d.rope_base = 0.0f;
     }
     return d;
 }
@@ -299,12 +316,14 @@ void DecoderRunner::Impl::encode_norm(GpuEncoder& e, gpu_ptr x, gpu_ptr y, gpu_p
     n.n = cfg.n_embd;
     n.eps = cfg.rms_eps;
     n.d[n.n_desc++] = {x, y, w};
-    e.dispatch(Kernel::RmsNorm, n, {1}, {kReduceThreads});
+    const size_t len = offsetof(kargs::NormArgs, d) + sizeof(kargs::NormDesc);
+    e.dispatch_raw(Kernel::RmsNorm, &n, len, {1}, {kNormThreads});
 }
 
 void DecoderRunner::Impl::encode_glu(GpuEncoder& e, uint32_t n_mats) {
     const kargs::GluArgs glu{a.gate, a.up, a.act, cfg.n_ff, cfg.n_ff, kargs::GLU_SWIGLU, 0, 0};
-    e.dispatch(Kernel::Glu, glu, {groups(cfg.n_ff, kEltThreads), n_mats}, {kEltThreads});
+    const uint32_t items = (cfg.n_ff & 3u) == 0u ? (cfg.n_ff >> 2) : cfg.n_ff;
+    e.dispatch(Kernel::Glu, glu, {groups(items, kEltThreads), n_mats}, {kEltThreads});
 }
 
 void DecoderRunner::Impl::encode_layer(GpuEncoder& e, uint32_t il, uint32_t pos) {
@@ -331,14 +350,25 @@ void DecoderRunner::Impl::encode_layer(GpuEncoder& e, uint32_t il, uint32_t pos)
         hn.d[2].tq = kv_mode;
         hn.d[2].cache_scale = v_scale[il] + scale_off;
     }
-    e.dispatch(Kernel::HeadNorm, hn, {c.n_head + 2 * c.n_head_kv}, {kHeadThreads});
+    const uint32_t head_threads = std::min(128u, std::max(32u, groups(c.head_dim, 32) * 32));
+    e.dispatch_raw(Kernel::HeadNorm, &hn, offsetof(kargs::HeadNormArgs, d) + hn.n_desc * sizeof(kargs::HeadNormDesc),
+                   {c.n_head + 2 * c.n_head_kv}, {head_threads});
 
     const uint32_t n_split = std::min(kMaxAttnSplits, groups(pos + 1, kPositionsPerSplit));
+    const bool use_gqa = !tq && c.head_dim <= 128 && (c.n_head / c.n_head_kv) <= 4;
+    const bool direct_out = !tq && n_split == 1;
     const kargs::AttnArgs at{a.q, k_cache[il], v_cache[il], a.partial, 0, 0, c.n_head, c.n_head_kv, c.head_dim,
-                             pos, 0, 0, n_split, 0, 0, c.attn_scale, k_scale[il], v_scale[il], kv_mode, 0};
-    e.dispatch(Kernel::AttnDecode, at, {c.n_head, n_split}, {kargs::kAttnThreads});
-    const kargs::AttnReduceArgs ar{a.partial, 0, 0, a.attn_out, c.head_dim, n_split, kv_mode, 0};
-    e.dispatch(Kernel::AttnReduce, ar, {c.n_head}, {c.head_dim});
+                             pos, 0, 0, n_split, 0, 0, c.attn_scale, k_scale[il], v_scale[il], kv_mode, 0, 1, 0,
+                             0, 0, direct_out ? a.attn_out : 0};
+    if (use_gqa) {
+        e.dispatch(Kernel::AttnDecodeGqa, at, {c.n_head_kv, n_split}, {kargs::kAttnThreads});
+    } else {
+        e.dispatch(Kernel::AttnDecode, at, {c.n_head, n_split}, {kargs::kAttnThreads});
+    }
+    if (!direct_out) {
+        const kargs::AttnReduceArgs ar{a.partial, 0, 0, a.attn_out, c.head_dim, n_split, kv_mode, 0};
+        e.dispatch(Kernel::AttnReduce, ar, {c.n_head}, {c.head_dim});
+    }
     e.gemv({dense(L.wo, a.attn_out, a.x, 0, true)});
 
     encode_norm(e, a.x, a.normed, L.ffn_norm.addr);
@@ -357,7 +387,8 @@ void DecoderRunner::Impl::encode_layer(GpuEncoder& e, uint32_t il, uint32_t pos)
     encode_glu(e, c.n_expert_used);
     e.gemv({experts(L.down, a.act, c.n_ff, a.expert_out, n)});
     const kargs::WeightedSumArgs ws{a.expert_out, a.expert_weights, a.x, n, c.n_expert_used, a.x, c.residual_scale, 0};
-    e.dispatch(Kernel::WeightedSum, ws, {groups(n, kEltThreads)}, {kEltThreads});
+    const uint32_t ws_items = (n & 3u) == 0u ? (n >> 2) : n;
+    e.dispatch(Kernel::WeightedSum, ws, {groups(ws_items, kEltThreads)}, {kEltThreads});
 }
 
 void DecoderRunner::Impl::encode_layer_batch(GpuEncoder& e, uint32_t il, uint32_t pos, uint32_t T) {
@@ -366,7 +397,7 @@ void DecoderRunner::Impl::encode_layer_batch(GpuEncoder& e, uint32_t il, uint32_
     const uint32_t n = c.n_embd, q_dim = c.n_head * c.head_dim, kv_dim = c.n_head_kv * c.head_dim;
 
     kargs::NormArgs na{n, c.rms_eps, 1, 0, {{a.x, a.normed, L.attn_norm.addr}}};
-    e.dispatch(Kernel::RmsNorm, na, {1, T}, {kReduceThreads});
+    e.dispatch_raw(Kernel::RmsNorm, &na, offsetof(kargs::NormArgs, d) + sizeof(kargs::NormDesc), {1, T}, {kNormThreads});
     e.gemm({gemm(L.wq, a.normed, a.q, T, L.bq.addr), gemm(L.wk, a.normed, a.k, T, L.bk.addr),
             gemm(L.wv, a.normed, a.v, T, L.bv.addr)});
 
@@ -389,34 +420,39 @@ void DecoderRunner::Impl::encode_layer_batch(GpuEncoder& e, uint32_t il, uint32_
         hn.d[2].tq = kv_mode;
         hn.d[2].cache_scale = v_scale[il];
     }
-    e.dispatch(Kernel::HeadNorm, hn, {c.n_head + 2 * c.n_head_kv, T}, {kHeadThreads});
+    const uint32_t head_threads = std::min(128u, std::max(32u, groups(c.head_dim, 32) * 32));
+    e.dispatch_raw(Kernel::HeadNorm, &hn, offsetof(kargs::HeadNormArgs, d) + hn.n_desc * sizeof(kargs::HeadNormDesc),
+                   {c.n_head + 2 * c.n_head_kv, T}, {head_threads});
 
     void* flash_pipeline = tq ? nullptr : lib->attn_prefill_pipeline(c.head_dim);
     const bool flash = flash_pipeline != nullptr;
     const uint32_t n_split = flash || T * c.n_head >= kMinAttnGroups
                                  ? 1
                                  : std::min({kMaxAttnSplits, groups(pos + T, kPositionsPerSplit), kPrefillChunk / T});
+    const bool direct_out = flash || (!tq && n_split == 1);
     const kargs::AttnArgs at{a.q, k_cache[il], v_cache[il], a.partial, 0, 0, c.n_head, c.n_head_kv, c.head_dim,
-                             pos, 0, 0, n_split, 0, 0, c.attn_scale, k_scale[il], v_scale[il], kv_mode, 0, T, 0};
+                             pos, 0, 0, n_split, 0, 0, c.attn_scale, k_scale[il], v_scale[il], kv_mode, 0, T, 0,
+                             0, 0, direct_out ? a.attn_out : 0};
     if (flash) {
         e.dispatch_pipeline(flash_pipeline, &at, sizeof(at), {groups(T, kargs::kAttnPrefillBQ), c.n_head},
-                            {kargs::kAttnPrefillThreads}, true);
+                            {kargs::kAttnPrefillThreads}, true, KernelLibrary::attn_prefill_tg_bytes(c.head_dim));
     } else {
         e.dispatch(Kernel::AttnDecode, at, {c.n_head, n_split, T}, {kargs::kAttnThreads});
     }
-    const kargs::AttnReduceArgs ar{a.partial, 0, 0, a.attn_out, c.head_dim, n_split, kv_mode, c.n_head};
-    e.dispatch(Kernel::AttnReduce, ar, {c.n_head * T}, {c.head_dim});
+    if (!direct_out) {
+        const kargs::AttnReduceArgs ar{a.partial, 0, 0, a.attn_out, c.head_dim, n_split, kv_mode, c.n_head};
+        e.dispatch(Kernel::AttnReduce, ar, {c.n_head * T}, {c.head_dim});
+    }
     e.gemm({gemm(L.wo, a.attn_out, a.x, T, 0, true)});
 
     kargs::NormArgs nf{n, c.rms_eps, 1, 0, {{a.x, a.normed, L.ffn_norm.addr}}};
-    e.dispatch(Kernel::RmsNorm, nf, {1, T}, {kReduceThreads});
+    e.dispatch_raw(Kernel::RmsNorm, &nf, offsetof(kargs::NormArgs, d) + sizeof(kargs::NormDesc), {1, T}, {kNormThreads});
     if (c.n_expert != 0) {
         encode_moe_batch(e, L, T);
         return;
     }
     e.gemm({gemm(L.gate, a.normed, a.gate, T), gemm(L.up, a.normed, a.up, T)});
-    const kargs::GluArgs glu{a.gate, a.up, a.act, c.n_ff, c.n_ff, kargs::GLU_SWIGLU, 0, 0};
-    e.dispatch(Kernel::Glu, glu, {groups(c.n_ff, kEltThreads), T}, {kEltThreads});
+    encode_glu(e, T);
     e.gemm({gemm(L.down, a.act, a.x, T, 0, true)});
 }
 
@@ -428,15 +464,31 @@ void DecoderRunner::Impl::encode_moe_batch(GpuEncoder& e, const DecoderLayer& L,
     const kargs::RouterArgs ra{a.router_logits, 0, a.expert_ids, a.expert_weights, c.n_expert, c.n_expert_used,
                                kargs::GATE_SOFTMAX, c.expert_weights_norm, w_scale, 0.0f};
     e.dispatch(Kernel::Router, ra, {T}, {groups(c.n_expert, 32) * 32});
-    e.dispatch(Kernel::MoeGroup, kargs::MoeGroupArgs{a.expert_ids, a.expert_off, a.row_map, slots, c.n_expert}, {1},
-               {kMoeGroupThreads});
-    e.gemm({grouped(L.gate, a.normed, a.gate, T, c.n_expert_used, false),
-            grouped(L.up, a.normed, a.up, T, c.n_expert_used, false)});
+    const bool same_gu = L.gate.type == L.up.type;
+    const uint32_t moe_bn = (slots / c.n_expert <= 40u) ? kargs::kGemmBN32 : kargs::kGemmBN;
+    const uint32_t rt_ff = groups(c.n_ff, kargs::kGemmBM);
+    const uint32_t rt_gu = same_gu ? 2 * rt_ff : rt_ff;
+    const uint32_t rt_dn = groups(c.n_embd, kargs::kGemmBM);
+    e.dispatch(Kernel::MoeGroup,
+               kargs::MoeGroupArgs{a.expert_ids, a.expert_off, a.row_map, slots, c.n_expert, a.moe_tiles,
+                                   a.moe_indirect, moe_bn, rt_gu, rt_dn, 0},
+               {1}, {kMoeGroupThreads});
+    const size_t ind0 = size_t(a.moe_indirect - pool.gpuAddress);
+    const size_t ind1 = ind0 + 3 * sizeof(uint32_t);
+    auto g = grouped(L.gate, a.normed, a.gate, T, c.n_expert_used, false);
+    auto u = grouped(L.up, a.normed, a.up, T, c.n_expert_used, false);
+    if (same_gu) {
+        e.gemm_indirect({g, u}, (__bridge void*)pool, ind0, moe_bn);
+    } else {
+        e.gemm_indirect({g}, (__bridge void*)pool, ind0, moe_bn);
+        e.gemm_indirect({u}, (__bridge void*)pool, ind0, moe_bn);
+    }
     encode_glu(e, slots);
-    e.gemm({grouped(L.down, a.act, a.expert_out, T, 0, true)});
+    e.gemm_indirect({grouped(L.down, a.act, a.expert_out, T, 0, true)}, (__bridge void*)pool, ind1, moe_bn);
     const kargs::WeightedSumArgs ws{a.expert_out, a.expert_weights, a.x, c.n_embd, c.n_expert_used, a.x,
                                     c.residual_scale, 0};
-    e.dispatch(Kernel::WeightedSum, ws, {groups(c.n_embd, kEltThreads), T}, {kEltThreads});
+    const uint32_t ws_items = (c.n_embd & 3u) == 0u ? (c.n_embd >> 2) : c.n_embd;
+    e.dispatch(Kernel::WeightedSum, ws, {groups(ws_items, kEltThreads), T}, {kEltThreads});
 }
 
 bool DecoderRunner::Impl::batchable() const {
@@ -454,7 +506,7 @@ Result<uint32_t> DecoderRunner::Impl::finish(GpuEncoder& e, gpu_ptr x_last, std:
     const auto& c = cfg;
     encode_norm(e, x_last, a.normed, output_norm.addr);
     e.gemv({dense(output, a.normed, a.logits)});
-    e.dispatch(Kernel::Argmax, kargs::ArgmaxArgs{a.logits, a.argmax, c.n_vocab}, {1}, {kReduceThreads});
+    e.dispatch(Kernel::Argmax, kargs::ArgmaxArgs{a.logits, a.argmax, c.n_vocab}, {1}, {kReduceThreads}, false);
     auto gpu_ms = e.commit_and_wait();
     if (!gpu_ms) return gpu_ms.error();
     timing.gpu_ms += gpu_ms.value();
@@ -490,24 +542,26 @@ Result<uint32_t> DecoderRunner::prefill(const std::vector<uint32_t>& tokens, uin
     m.timing.gpu_ms = 0;
     const uint32_t n = c.n_embd;
     int32_t* ids = reinterpret_cast<int32_t*>(m.pool_host(m.a.token));
-    for (size_t off = 0; off < tokens.size(); off += kPrefillChunk) {
-        const uint32_t T = uint32_t(std::min<size_t>(kPrefillChunk, tokens.size() - off));
-        for (uint32_t i = 0; i < T; ++i) ids[i] = int32_t(tokens[off + i]);
-        GpuEncoder e(*m.lib);
-        e.dispatch(Kernel::GetRow,
-                   kargs::GetRowArgs{m.tok_embd.addr, m.a.token, m.a.x, m.tok_embd.type, n, c.embedding_scale},
-                   {groups(n / 16, 64), T}, {64});
-        for (uint32_t il = 0; il < c.n_layer; ++il) {
-            m.encode_layer_batch(e, il, pos, T);
-            if ((il + 1) % kLayersPerSubmit == 0) e.flush();
+    @autoreleasepool {
+        for (size_t off = 0; off < tokens.size(); off += kPrefillChunk) {
+            const uint32_t T = uint32_t(std::min<size_t>(kPrefillChunk, tokens.size() - off));
+            for (uint32_t i = 0; i < T; ++i) ids[i] = int32_t(tokens[off + i]);
+            GpuEncoder e(*m.lib);
+            e.dispatch(Kernel::GetRow,
+                       kargs::GetRowArgs{m.tok_embd.addr, m.a.token, m.a.x, m.tok_embd.type, n, c.embedding_scale},
+                       {groups(n / 16, 64), T}, {64});
+            for (uint32_t il = 0; il < c.n_layer; ++il) {
+                m.encode_layer_batch(e, il, pos, T);
+                if ((il + 1) % kLayersPerSubmit == 0) e.flush();
+            }
+            pos += T;
+            if (off + T == tokens.size()) {
+                return m.finish(e, m.a.x + uint64_t(T - 1) * n * sizeof(float), logits, wall0);
+            }
+            auto gpu_ms = e.commit_and_wait();
+            if (!gpu_ms) return gpu_ms.error();
+            m.timing.gpu_ms += gpu_ms.value();
         }
-        pos += T;
-        if (off + T == tokens.size()) {
-            return m.finish(e, m.a.x + uint64_t(T - 1) * n * sizeof(float), logits, wall0);
-        }
-        auto gpu_ms = e.commit_and_wait();
-        if (!gpu_ms) return gpu_ms.error();
-        m.timing.gpu_ms += gpu_ms.value();
     }
     return err("unreachable");
 }
@@ -519,24 +573,26 @@ Result<uint32_t> DecoderRunner::step(uint32_t token, uint32_t pos, std::vector<f
     if (token >= c.n_vocab) return err("token id out of range");
     const auto wall0 = std::chrono::steady_clock::now();
 
-    *reinterpret_cast<int32_t*>(m.pool_host(m.a.token)) = int32_t(token);
-    GpuEncoder e(*m.lib);
-    const uint32_t n = c.n_embd;
-    e.dispatch(Kernel::GetRow,
-               kargs::GetRowArgs{m.tok_embd.addr, m.a.token, m.a.x, m.tok_embd.type, n, c.embedding_scale},
-               {groups(n / 16, 64)}, {64});
-    for (uint32_t il = 0; il < c.n_layer; ++il) {
-        m.encode_layer(e, il, pos);
-        if ((il + 1) % kLayersPerSubmit == 0) e.flush();
-    }
-    m.encode_norm(e, m.a.x, m.a.normed, m.output_norm.addr);
-    e.gemv({m.dense(m.output, m.a.normed, m.a.logits)});
-    e.dispatch(Kernel::Argmax, kargs::ArgmaxArgs{m.a.logits, m.a.argmax, c.n_vocab}, {1}, {kReduceThreads});
+    @autoreleasepool {
+        *reinterpret_cast<int32_t*>(m.pool_host(m.a.token)) = int32_t(token);
+        GpuEncoder e(*m.lib);
+        const uint32_t n = c.n_embd;
+        e.dispatch(Kernel::GetRow,
+                   kargs::GetRowArgs{m.tok_embd.addr, m.a.token, m.a.x, m.tok_embd.type, n, c.embedding_scale},
+                   {groups(n / 16, 64)}, {64});
+        for (uint32_t il = 0; il < c.n_layer; ++il) {
+            m.encode_layer(e, il, pos);
+            if ((il + 1) % kLayersPerSubmit == 0) e.flush();
+        }
+        m.encode_norm(e, m.a.x, m.a.normed, m.output_norm.addr);
+        e.gemv({m.dense(m.output, m.a.normed, m.a.logits)});
+        e.dispatch(Kernel::Argmax, kargs::ArgmaxArgs{m.a.logits, m.a.argmax, c.n_vocab}, {1}, {kReduceThreads}, false);
 
-    auto gpu_ms = e.commit_and_wait();
-    if (!gpu_ms) return gpu_ms.error();
-    m.timing.gpu_ms = gpu_ms.value();
-    m.timing.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall0).count();
+        auto gpu_ms = e.commit_and_wait();
+        if (!gpu_ms) return gpu_ms.error();
+        m.timing.gpu_ms = gpu_ms.value();
+        m.timing.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall0).count();
+    }
 
     if (logits) {
         const float* lp = reinterpret_cast<const float*>(m.pool_host(m.a.logits));

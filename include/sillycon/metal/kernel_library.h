@@ -16,6 +16,7 @@ namespace sillycon {
 enum class Kernel : uint8_t {
     GetRow,
     AttnDecode,
+    AttnDecodeGqa,
     AttnReduce,
     RmsNorm,
     HeadNorm,
@@ -45,16 +46,25 @@ public:
     GpuEncoder& operator=(const GpuEncoder&) = delete;
 
     template <typename T>
-    void dispatch(Kernel k, const T& args, Dim3 groups, Dim3 threads) {
-        dispatch_raw(k, &args, sizeof(T), groups, threads);
+    void dispatch(Kernel k, const T& args, Dim3 groups, Dim3 threads, bool barrier = true) {
+        dispatch_raw(k, &args, sizeof(T), groups, threads, barrier);
     }
-    void dispatch_raw(Kernel k, const void* args, size_t len, Dim3 groups, Dim3 threads);
-    void dispatch_pipeline(void* pipeline, const void* args, size_t len, Dim3 groups, Dim3 threads, bool barrier);
+    void dispatch_raw(Kernel k, const void* args, size_t len, Dim3 groups, Dim3 threads, bool barrier = true);
+    void dispatch_pipeline(void* pipeline, const void* args, size_t len, Dim3 groups, Dim3 threads, bool barrier,
+                           size_t tg_mem = 0);
+    void dispatch_indirect(void* pipeline, const void* args, size_t len, void* indirect_buf, size_t indirect_offset,
+                           Dim3 threads, bool barrier);
 
     void gemv(const kargs::GemvDesc* descs, size_t count);
     void gemv(std::initializer_list<kargs::GemvDesc> descs) { gemv(descs.begin(), descs.size()); }
     void gemm(const kargs::GemmDesc* descs, size_t count);
     void gemm(std::initializer_list<kargs::GemmDesc> descs) { gemm(descs.begin(), descs.size()); }
+    void gemm_indirect(const kargs::GemmDesc* descs, size_t count, void* indirect_buf, size_t indirect_offset,
+                       uint32_t bn = kargs::kGemmBN);
+    void gemm_indirect(std::initializer_list<kargs::GemmDesc> descs, void* indirect_buf, size_t indirect_offset,
+                       uint32_t bn = kargs::kGemmBN) {
+        gemm_indirect(descs.begin(), descs.size(), indirect_buf, indirect_offset, bn);
+    }
     void flush();
 
     Result<double> commit_and_wait();
@@ -65,6 +75,7 @@ private:
     void* cmd_ = nullptr;
     void* enc_ = nullptr;
     void* first_cmd_ = nullptr;
+    void* last_pipeline_ = nullptr;
     uint32_t dispatches_ = 0;
 };
 
@@ -79,7 +90,9 @@ public:
     [[nodiscard]] void* pipeline(Kernel k) const { return pipelines_[size_t(k)]; }
     [[nodiscard]] void* gemv_pipeline(uint32_t weight_type) const;
     [[nodiscard]] void* gemm_pipeline(uint32_t weight_type) const;
+    [[nodiscard]] void* gemm32_pipeline(uint32_t weight_type) const;
     [[nodiscard]] void* attn_prefill_pipeline(uint32_t head_dim) const;
+    static size_t attn_prefill_tg_bytes(uint32_t head_dim);
     [[nodiscard]] void* queue() const { return queue_; }
     [[nodiscard]] void* event() const { return event_; }
     uint64_t next_event_value() const { return ++event_value_; }
@@ -94,6 +107,7 @@ private:
     std::array<void*, size_t(Kernel::Count)> pipelines_{};
     std::array<void*, std::size(kargs::kWeightTypes)> gemv_pipelines_{};
     std::array<void*, std::size(kargs::kWeightTypes)> gemm_pipelines_{};
+    std::array<void*, std::size(kargs::kWeightTypes)> gemm32_pipelines_{};
     std::array<void*, std::size(kargs::kAttnPrefillHeadDims)> attn_prefill_pipelines_{};
 };
 

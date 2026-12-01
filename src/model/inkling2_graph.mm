@@ -78,7 +78,8 @@ void Inkling2Runner::Impl::encode_layer(GpuEncoder& e, uint32_t slot_index, uint
                 kv_conv_scale};
     kvc.d[1] = {a.v, L.v_conv.addr, slot.conv_state + uint64_t(kv_dim) * lm1 * 4, swa ? 0 : a.v_taps, 0, a.v,
                 kv_dim, c.conv_len, c.head_dim, kv_conv_scale};
-    e.dispatch(Kernel::ShortConv, kvc, {groups(kv_dim, kEltThreads), 2}, {kEltThreads});
+    e.dispatch_raw(Kernel::ShortConv, &kvc, offsetof(kargs::ConvArgs, d) + kvc.n_desc * sizeof(kargs::ConvDesc),
+                   {groups(kv_dim, kEltThreads), 2}, {kEltThreads});
 
     encode_attention(e, slot, L, pos, T);
     encode_matmul(e, MatList{{Mat{&L.wo, a.attn_out, a.o, n, q_dim}}, 1}, T);
@@ -91,7 +92,8 @@ void Inkling2Runner::Impl::encode_layer(GpuEncoder& e, uint32_t slot_index, uint
     pc.n_tok = T;
     pc.d[0] = {a.o, L.attn_post_conv.addr, slot.conv_state + attn_state_off, 0, new_block ? 0 : a.x, a.x, n,
                c.conv_len, n, post_scale};
-    e.dispatch(Kernel::ShortConv, pc, {groups(n, kEltThreads), 1}, {kEltThreads});
+    e.dispatch_raw(Kernel::ShortConv, &pc, offsetof(kargs::ConvArgs, d) + sizeof(kargs::ConvDesc),
+                   {groups(n, kEltThreads), 1}, {kEltThreads});
     if (new_block) blocks.push(block_slot);
 
     gpu_ptr ffn_in = a.ffn_mix;
@@ -105,7 +107,8 @@ void Inkling2Runner::Impl::encode_layer(GpuEncoder& e, uint32_t slot_index, uint
     fc.n_tok = T;
     fc.d[0] = {a.ffn_out, L.ffn_post_conv.addr, slot.conv_state + ffn_state_off, 0, a.x, a.x, n, c.conv_len, n,
                post_scale};
-    e.dispatch(Kernel::ShortConv, fc, {groups(n, kEltThreads), 1}, {kEltThreads});
+    e.dispatch_raw(Kernel::ShortConv, &fc, offsetof(kargs::ConvArgs, d) + sizeof(kargs::ConvDesc),
+                   {groups(n, kEltThreads), 1}, {kEltThreads});
 }
 
 void Inkling2Runner::Impl::encode_attention(GpuEncoder& e, const Inkling2Slot& slot, const Inkling2Layer& L,
@@ -158,7 +161,8 @@ void Inkling2Runner::Impl::encode_attention(GpuEncoder& e, const Inkling2Slot& s
         hn.d[2].tq = kv_mode;
         hn.d[2].cache_scale = slot.v_scale;
     }
-    e.dispatch(Kernel::HeadNorm, hn, {2 * c.n_head + 2 * c.n_head_kv, T}, {kHeadThreads});
+    e.dispatch_raw(Kernel::HeadNorm, &hn, offsetof(kargs::HeadNormArgs, d) + hn.n_desc * sizeof(kargs::HeadNormDesc),
+                   {2 * c.n_head + 2 * c.n_head_kv, T}, {kHeadThreads});
 
     const uint32_t window = slot.swa ? c.n_swa : 0;
     const uint32_t span = window ? std::min(pos + T, window) : pos + T;
@@ -168,17 +172,21 @@ void Inkling2Runner::Impl::encode_attention(GpuEncoder& e, const Inkling2Slot& s
     void* flash = T > 1 && !tq && c.n_rel <= kargs::kAttnPrefillMaxRel ? lib->attn_prefill_pipeline(c.head_dim)
                                                                       : nullptr;
     const uint32_t splits = flash ? 1 : n_split;
+    const bool direct_out = flash;
     kargs::AttnArgs at{a.q, slot.k_cache, slot.v_cache, a.partial, L.rel_bias.addr, a.r, c.n_head, c.n_head_kv,
                        c.head_dim, pos, 0, slot.ring, splits, c.n_rel, uint32_t(L.rel_bias.dims[1]),
-                       1.0f / std::sqrt(float(c.head_dim)), slot.k_scale, slot.v_scale, kv_mode, window, T, 0};
+                       1.0f / std::sqrt(float(c.head_dim)), slot.k_scale, slot.v_scale, kv_mode, window, T, 0,
+                       direct_out ? a.sink : 0, direct_out ? a.gate : 0, direct_out ? a.attn_out : 0};
     if (flash) {
         e.dispatch_pipeline(flash, &at, sizeof(at), {groups(T, kargs::kAttnPrefillBQ), c.n_head},
-                            {kargs::kAttnPrefillThreads}, true);
+                            {kargs::kAttnPrefillThreads}, true, KernelLibrary::attn_prefill_tg_bytes(c.head_dim));
     } else {
         e.dispatch(Kernel::AttnDecode, at, {c.n_head, n_split, T}, {kargs::kAttnThreads});
     }
-    kargs::AttnReduceArgs ar{a.partial, a.sink, a.gate, a.attn_out, c.head_dim, splits, kv_mode, 0};
-    e.dispatch(Kernel::AttnReduce, ar, {c.n_head * T}, {c.head_dim});
+    if (!direct_out) {
+        kargs::AttnReduceArgs ar{a.partial, a.sink, a.gate, a.attn_out, c.head_dim, splits, kv_mode, 0};
+        e.dispatch(Kernel::AttnReduce, ar, {c.n_head * T}, {c.head_dim});
+    }
 }
 
 void Inkling2Runner::Impl::encode_moe(GpuEncoder& e, const Inkling2Layer& L, uint32_t T) {
@@ -191,25 +199,35 @@ void Inkling2Runner::Impl::encode_moe(GpuEncoder& e, const Inkling2Layer& L, uin
 
     const uint64_t gu_stride = L.gate_up.bytes / c.n_expert;
     const uint64_t dn_stride = L.down.bytes / c.n_expert;
+    const uint32_t moe_bn = (slots_t / c.n_expert <= 40u) ? kargs::kGemmBN32 : kargs::kGemmBN;
+    const size_t ind0 = size_t(a.moe_indirect - pool.gpuAddress);
+    const size_t ind1 = ind0 + 3 * sizeof(uint32_t);
     if (T == 1) {
         e.gemv({{L.gate_up.addr, a.ffn_normed, a.gate_up, a.expert_ids, L.gate_up_scale.addr, gu_stride, 2 * ff, n,
                  L.gate_up.type, 0, k, 0, 2 * ff, 0}});
     } else {
-        e.dispatch(Kernel::MoeGroup, kargs::MoeGroupArgs{a.expert_ids, a.expert_off, a.row_map, slots_t, c.n_expert},
+        e.dispatch(Kernel::MoeGroup,
+                   kargs::MoeGroupArgs{a.expert_ids, a.expert_off, a.row_map, slots_t, c.n_expert, a.moe_tiles,
+                                       a.moe_indirect, moe_bn, groups(2 * ff, kargs::kGemmBM),
+                                       groups(n, kargs::kGemmBM), 0},
                    {1}, {kMoeGroupThreads});
-        e.gemm({grouped(L.gate_up, L.gate_up_scale, a.ffn_normed, a.gate_up, 2 * ff, n, T, k, false)});
+        e.gemm_indirect({grouped(L.gate_up, L.gate_up_scale, a.ffn_normed, a.gate_up, 2 * ff, n, T, k, false)},
+                        (__bridge void*)pool, ind0, moe_bn);
     }
     kargs::GluArgs glu{a.gate_up, a.gate_up + ff * 4, a.act, ff, 2 * ff, kargs::GLU_SITU, c.situ_beta,
                        c.situ_linear_beta};
-    e.dispatch(Kernel::Glu, glu, {groups(ff, kEltThreads), slots_t}, {kEltThreads});
+    const uint32_t glu_items = (ff & 3u) == 0u ? (ff >> 2) : ff;
+    e.dispatch(Kernel::Glu, glu, {groups(glu_items, kEltThreads), slots_t}, {kEltThreads});
     if (T == 1) {
         e.gemv({{L.down.addr, a.act, a.expert_out, a.expert_ids, L.down_scale.addr, dn_stride, n, ff, L.down.type, 0,
                  k, ff, n, 0}});
     } else {
-        e.gemm({grouped(L.down, L.down_scale, a.act, a.expert_out, n, ff, T, 0, true)});
+        e.gemm_indirect({grouped(L.down, L.down_scale, a.act, a.expert_out, n, ff, T, 0, true)},
+                        (__bridge void*)pool, ind1, moe_bn);
     }
-    kargs::WeightedSumArgs ws{a.expert_out, a.expert_weights, a.ffn_out, n, k};
-    e.dispatch(Kernel::WeightedSum, ws, {groups(n, kEltThreads), T}, {kEltThreads});
+    kargs::WeightedSumArgs ws{a.expert_out, a.expert_weights, a.ffn_out, n, k, 0, 0.0f, 0};
+    const uint32_t ws_items = (n & 3u) == 0u ? (n >> 2) : n;
+    e.dispatch(Kernel::WeightedSum, ws, {groups(ws_items, kEltThreads), T}, {kEltThreads});
 }
 
 kargs::GemmDesc Inkling2Runner::Impl::grouped(const TensorRef& wt, const TensorRef& scale, gpu_ptr x, gpu_ptr y,
@@ -232,6 +250,7 @@ kargs::GemmDesc Inkling2Runner::Impl::grouped(const TensorRef& wt, const TensorR
     d.x_div = x_div;
     d.y_map = y_map;
     d.n_mats = cfg.n_expert;
+    d.moe_tiles = a.moe_tiles;
     return d;
 }
 
@@ -246,7 +265,7 @@ void Inkling2Runner::Impl::encode_forward(GpuEncoder& e, uint32_t pos, uint32_t 
     uint32_t encoded = 0;
     auto layer = [&](uint32_t slot, uint32_t ip, const gpu_ptr* msgs) {
         encode_layer(e, slot, ip, pos, T, blocks, msgs);
-        if (++encoded % kLayersPerSubmit == 0) e.flush();
+        if (T > 1 && ++encoded % kLayersPerSubmit == 0) e.flush();
     };
     for (uint32_t ip = 0; ip < c.loop_start; ++ip) layer(ip, ip, nullptr);
 
@@ -290,7 +309,7 @@ Result<uint32_t> Inkling2Runner::Impl::finish(GpuEncoder& e, uint32_t, std::vect
     const uint32_t n = c.n_embd;
     encode_norm(e, {{a.ffn_mix, a.ffn_normed, w.output_norm.addr}}, c.rms_eps);
     encode_matmul(e, MatList{{Mat{&w.output, a.ffn_normed, a.logits, c.n_vocab_padded, n}}, 1}, 1);
-    e.dispatch(Kernel::Argmax, kargs::ArgmaxArgs{a.logits, a.argmax, c.n_vocab}, {1}, {1024});
+    e.dispatch(Kernel::Argmax, kargs::ArgmaxArgs{a.logits, a.argmax, c.n_vocab}, {1}, {1024}, false);
 
     auto gpu_ms = e.commit_and_wait();
     if (!gpu_ms) return gpu_ms.error();
@@ -306,34 +325,40 @@ Result<uint32_t> Inkling2Runner::Impl::finish(GpuEncoder& e, uint32_t, std::vect
     return uint32_t(*reinterpret_cast<const int32_t*>(pool_host(a.argmax)));
 }
 
+Result<uint32_t> Inkling2Runner::Impl::prefill_tokens(const uint32_t* tokens, size_t count, uint32_t pos,
+                                                      std::vector<float>* logits) {
+    const auto& c = cfg;
+    if (count == 0) return err("empty prompt");
+    if (uint64_t(pos) + count > opts.max_ctx) return err("position exceeds max_ctx");
+    for (size_t i = 0; i < count; ++i) {
+        if (tokens[i] >= c.n_vocab) return err("token id out of range");
+    }
+    const auto wall0 = std::chrono::steady_clock::now();
+    timing.gpu_ms = 0;
+    int32_t* ids = reinterpret_cast<int32_t*>(pool_host(a.token));
+    @autoreleasepool {
+        for (size_t off = 0; off < count; off += kPrefillChunk) {
+            const uint32_t T = uint32_t(std::min<size_t>(kPrefillChunk, count - off));
+            for (uint32_t i = 0; i < T; ++i) ids[i] = int32_t(tokens[off + i]);
+            GpuEncoder e(*lib);
+            encode_forward(e, pos, T);
+            pos += T;
+            if (off + T == count) return finish(e, T - 1, logits, wall0);
+            auto gpu_ms = e.commit_and_wait();
+            if (!gpu_ms) return gpu_ms.error();
+            timing.gpu_ms += gpu_ms.value();
+        }
+    }
+    return err("unreachable");
+}
+
 Result<uint32_t> Inkling2Runner::step(uint32_t token, uint32_t pos, std::vector<float>* logits) {
-    return prefill({token}, pos, logits);
+    return impl_->prefill_tokens(&token, 1, pos, logits);
 }
 
 Result<uint32_t> Inkling2Runner::prefill(const std::vector<uint32_t>& tokens, uint32_t pos,
                                          std::vector<float>* logits) {
-    auto& m = *impl_;
-    const auto& c = m.cfg;
-    if (tokens.empty()) return err("empty prompt");
-    if (uint64_t(pos) + tokens.size() > m.opts.max_ctx) return err("position exceeds max_ctx");
-    for (uint32_t t : tokens) {
-        if (t >= c.n_vocab) return err("token id out of range");
-    }
-    const auto wall0 = std::chrono::steady_clock::now();
-    m.timing.gpu_ms = 0;
-    int32_t* ids = reinterpret_cast<int32_t*>(m.pool_host(m.a.token));
-    for (size_t off = 0; off < tokens.size(); off += kPrefillChunk) {
-        const uint32_t T = uint32_t(std::min<size_t>(kPrefillChunk, tokens.size() - off));
-        for (uint32_t i = 0; i < T; ++i) ids[i] = int32_t(tokens[off + i]);
-        GpuEncoder e(*m.lib);
-        m.encode_forward(e, pos, T);
-        pos += T;
-        if (off + T == tokens.size()) return m.finish(e, T - 1, logits, wall0);
-        auto gpu_ms = e.commit_and_wait();
-        if (!gpu_ms) return gpu_ms.error();
-        m.timing.gpu_ms += gpu_ms.value();
-    }
-    return err("unreachable");
+    return impl_->prefill_tokens(tokens.data(), tokens.size(), pos, logits);
 }
 
 Inkling2Runner::Inkling2Runner() : impl_(std::make_unique<Impl>()) {}

@@ -21,6 +21,24 @@ kernel void k_rmsnorm(constant NormArgs& a [[buffer(0)]],
     constant NormDesc& d = a.d[tg.x];
     device const float* x = d.x + ulong(tg.y) * a.n;
     device float* y = d.y + ulong(tg.y) * (a.y_stride ? a.y_stride : a.n);
+    const uint n4 = a.n >> 2;
+    if ((a.n & 3u) == 0u) {
+        device const float4* x4 = (device const float4*)x;
+        device float4* y4 = (device float4*)y;
+        device const float4* w4 = (device const float4*)d.w;
+        float ss = 0.0f;
+        for (uint i = tid; i < n4; i += nt) {
+            const float4 v = x4[i];
+            ss += dot(v, v);
+        }
+        const float scale = rsqrt(tg_sum(ss, scratch, tid, nt) / float(a.n) + a.eps);
+        if (w4) {
+            for (uint i = tid; i < n4; i += nt) y4[i] = x4[i] * scale * w4[i];
+        } else {
+            for (uint i = tid; i < n4; i += nt) y4[i] = x4[i] * scale;
+        }
+        return;
+    }
     float ss = 0.0f;
     for (uint i = tid; i < a.n; i += nt) ss += x[i] * x[i];
     const float scale = rsqrt(tg_sum(ss, scratch, tid, nt) / float(a.n) + a.eps);
@@ -122,9 +140,15 @@ kernel void k_head_norm(constant HeadNormArgs& a [[buffer(0)]],
             v1 *= d.weight[i1];
         }
         if (rotate) {
-            float theta = float(pos) * precise::pow(d.rope_base, -float(2 * p) / float(d.n_rot));
-            if (d.rope_freqs) theta /= d.rope_freqs[p];
-            const float c = precise::cos(theta), sn = precise::sin(theta);
+            float theta;
+            if (d.rope_base == 0.0f && d.rope_freqs) {
+                theta = float(pos) * d.rope_freqs[p];
+            } else {
+                theta = float(pos) * precise::pow(d.rope_base, -float(2 * p) / float(d.n_rot));
+                if (d.rope_freqs) theta /= d.rope_freqs[p];
+            }
+            float c;
+            const float sn = precise::sincos(theta, c);
             const float r0 = v0 * c - v1 * sn;
             v1 = v0 * sn + v1 * c;
             v0 = r0;
@@ -312,12 +336,54 @@ kernel void k_router(constant RouterArgs& a [[buffer(0)]],
     device const float* logits = a.logits + ulong(tok) * a.n_expert;
     device int* ids = a.ids + ulong(tok) * a.k;
     device float* weights = a.weights + ulong(tok) * a.k;
-    threadgroup float sel[1024];
-    threadgroup float prob[1024];
+
+    if (nt <= 32) {
+        const bool live = tid < a.n_expert;
+        const float logit = live ? logits[tid] : -INFINITY;
+        float p;
+        if (a.mode == GATE_SOFTMAX) {
+            const float mx = simd_max(logit);
+            const float e = live ? exp(logit - mx) : 0.0f;
+            p = e / simd_sum(e);
+        } else {
+            p = live ? 1.0f / (1.0f + exp(-logit)) : 0.0f;
+        }
+        float my_sel = live ? p + (a.sel_bias ? a.sel_bias[tid] : 0.0f) : -INFINITY;
+        float chosen[64];
+        for (uint k = 0; k < a.k; ++k) {
+            float v = my_sel;
+            uint idx = tid;
+            for (uint off = 16; off > 0; off >>= 1) {
+                const float ov = simd_shuffle_down(v, off);
+                const uint oi = simd_shuffle_down(idx, off);
+                if (ov > v || (ov == v && oi < idx)) {
+                    v = ov;
+                    idx = oi;
+                }
+            }
+            const uint win = simd_broadcast_first(idx);
+            const float win_p = simd_shuffle(p, ushort(win));
+            if (tid == win) my_sel = -INFINITY;
+            if (tid == 0) {
+                ids[k] = int(win);
+                chosen[k] = win_p;
+            }
+        }
+        if (tid == 0) {
+            float sum = 0.0f;
+            for (uint k = 0; k < a.k; ++k) sum += chosen[k];
+            const float div = a.normalize ? sum + a.norm_eps : 1.0f;
+            for (uint k = 0; k < a.k; ++k) weights[k] = chosen[k] / div * a.scale;
+        }
+        return;
+    }
+
     threadgroup float red_v[32];
+    threadgroup float red_p[32];
     threadgroup uint red_i[32];
     threadgroup float chosen[64];
     threadgroup float scratch[32];
+    threadgroup uint win_idx;
 
     const bool live = tid < a.n_expert;
     const float logit = live ? logits[tid] : -INFINITY;
@@ -334,23 +400,25 @@ kernel void k_router(constant RouterArgs& a [[buffer(0)]],
     } else {
         p = live ? 1.0f / (1.0f + exp(-logit)) : 0.0f;
     }
-    prob[tid] = p;
-    sel[tid] = live ? p + (a.sel_bias ? a.sel_bias[tid] : 0.0f) : -INFINITY;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float my_sel = live ? p + (a.sel_bias ? a.sel_bias[tid] : 0.0f) : -INFINITY;
 
     for (uint k = 0; k < a.k; ++k) {
-        float v = sel[tid];
+        float v = my_sel;
+        float pv = p;
         uint idx = tid;
         for (uint off = 16; off > 0; off >>= 1) {
             const float ov = simd_shuffle_down(v, off);
+            const float op = simd_shuffle_down(pv, off);
             const uint oi = simd_shuffle_down(idx, off);
             if (ov > v || (ov == v && oi < idx)) {
                 v = ov;
+                pv = op;
                 idx = oi;
             }
         }
         if (tid % 32 == 0) {
             red_v[tid / 32] = v;
+            red_p[tid / 32] = pv;
             red_i[tid / 32] = idx;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -358,14 +426,16 @@ kernel void k_router(constant RouterArgs& a [[buffer(0)]],
             for (uint s = 1; s < nt / 32; ++s) {
                 if (red_v[s] > v || (red_v[s] == v && red_i[s] < idx)) {
                     v = red_v[s];
+                    pv = red_p[s];
                     idx = red_i[s];
                 }
             }
             ids[k] = int(idx);
-            chosen[k] = prob[idx];
-            sel[idx] = -INFINITY;
+            chosen[k] = pv;
+            win_idx = idx;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == win_idx) my_sel = -INFINITY;
     }
     if (tid == 0) {
         float sum = 0.0f;
@@ -390,6 +460,24 @@ struct GluArgs {
 kernel void k_glu(constant GluArgs& a [[buffer(0)]],
                   uint2 gid [[thread_position_in_grid]]) {
     const uint i = gid.x;
+    if ((a.n & 3u) == 0u && (a.in_stride & 3u) == 0u) {
+        const uint n4 = a.n >> 2;
+        if (i >= n4) return;
+        const ulong in4 = ulong(gid.y) * (a.in_stride >> 2) + i;
+        const float4 g = ((device const float4*)a.gate)[in4];
+        const float4 u = ((device const float4*)a.up)[in4];
+        float4 res;
+        if (a.op == GLU_SWIGLU) {
+            res = g / (1.0f + exp2(-g * 1.4426950408889634f)) * u;
+        } else {
+            res = float4(glu_apply(a.op, g.x, u.x, a.alpha, a.beta),
+                         glu_apply(a.op, g.y, u.y, a.alpha, a.beta),
+                         glu_apply(a.op, g.z, u.z, a.alpha, a.beta),
+                         glu_apply(a.op, g.w, u.w, a.alpha, a.beta));
+        }
+        ((device float4*)a.out)[ulong(gid.y) * n4 + i] = res;
+        return;
+    }
     if (i >= a.n) return;
     const ulong in = ulong(gid.y) * a.in_stride + i;
     a.out[ulong(gid.y) * a.n + i] = glu_apply(a.op, a.gate[in], a.up[in], a.alpha, a.beta);
@@ -409,10 +497,21 @@ struct WeightedSumArgs {
 kernel void k_weighted_sum(constant WeightedSumArgs& a [[buffer(0)]],
                            uint2 gid [[thread_position_in_grid]]) {
     const uint i = gid.x;
-    if (i >= a.n) return;
     const ulong tok = gid.y;
-    device const float* y = a.y + tok * a.n_mats * a.n;
     device const float* w = a.weights + tok * a.n_mats;
+    if ((a.n & 3u) == 0u) {
+        const uint n4 = a.n >> 2;
+        if (i >= n4) return;
+        device const float4* y4 = (device const float4*)(a.y + tok * a.n_mats * a.n);
+        float4 acc = float4(0.0f);
+        for (uint e = 0; e < a.n_mats; ++e) acc = fma(y4[ulong(e) * n4 + i], w[e], acc);
+        if (a.scale != 0.0f) acc *= a.scale;
+        const ulong o4 = tok * n4 + i;
+        ((device float4*)a.out)[o4] = a.residual ? ((device const float4*)a.residual)[o4] + acc : acc;
+        return;
+    }
+    if (i >= a.n) return;
+    device const float* y = a.y + tok * a.n_mats * a.n;
     float acc = 0.0f;
     for (uint e = 0; e < a.n_mats; ++e) acc += w[e] * y[ulong(e) * a.n + i];
     if (a.scale != 0.0f) acc *= a.scale;
@@ -426,27 +525,78 @@ struct MoeGroupArgs {
     device uint* row_map;
     uint n_slots;
     uint n_expert;
+    device uint* tiles;
+    device uint* indirect;
+    uint tile_bn;
+    uint row_tiles0;
+    uint row_tiles1;
+    uint _pad;
 };
 
 constant constexpr uint MOE_MAX_EXPERTS = 1024;
 
 kernel void k_moe_group(constant MoeGroupArgs& a [[buffer(0)]],
                         uint tid [[thread_position_in_threadgroup]],
-                        uint nt [[threads_per_threadgroup]]) {
+                        uint nt [[threads_per_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
     threadgroup atomic_uint cursor[MOE_MAX_EXPERTS];
+    threadgroup uint sg_tot[32];
+    threadgroup uint sg_off[32];
+    threadgroup uint tsg_tot[32];
+    threadgroup uint tsg_off[32];
+    const uint n_sg = nt >> 5;
     for (uint e = tid; e < a.n_expert; e += nt) atomic_store_explicit(&cursor[e], 0, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = tid; s < a.n_slots; s += nt) atomic_fetch_add_explicit(&cursor[a.ids[s]], 1, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        uint acc = 0;
-        for (uint e = 0; e < a.n_expert; ++e) {
-            const uint c = atomic_load_explicit(&cursor[e], memory_order_relaxed);
-            a.offsets[e] = acc;
-            atomic_store_explicit(&cursor[e], acc, memory_order_relaxed);
-            acc += c;
+
+    uint base_off = 0;
+    uint base_tile = 0;
+    const uint bn = a.tile_bn ? a.tile_bn : 64u;
+    for (uint blk = 0; blk < a.n_expert; blk += nt) {
+        const uint e = blk + tid;
+        const uint c = e < a.n_expert ? atomic_load_explicit(&cursor[e], memory_order_relaxed) : 0u;
+        const uint tc = a.tiles && c > 0u ? (c + bn - 1u) / bn : 0u;
+        const uint p = simd_prefix_exclusive_sum(c);
+        const uint tp = simd_prefix_exclusive_sum(tc);
+        if (lane == 31) {
+            sg_tot[sg] = p + c;
+            tsg_tot[sg] = tp + tc;
         }
-        a.offsets[a.n_expert] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const uint sv = lane < n_sg ? sg_tot[lane] : 0u;
+            const uint tv = lane < n_sg ? tsg_tot[lane] : 0u;
+            sg_off[lane] = simd_prefix_exclusive_sum(sv);
+            tsg_off[lane] = simd_prefix_exclusive_sum(tv);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (e < a.n_expert) {
+            const uint off = base_off + sg_off[sg] + p;
+            a.offsets[e] = off;
+            atomic_store_explicit(&cursor[e], off, memory_order_relaxed);
+            if (a.tiles && tc > 0u) {
+                const uint toff = base_tile + tsg_off[sg] + tp;
+                for (uint t = 0; t < tc; ++t) {
+                    a.tiles[toff + t] = (e << 16) | (t * bn);
+                }
+            }
+        }
+        base_off += sg_off[n_sg - 1] + sg_tot[n_sg - 1];
+        base_tile += tsg_off[n_sg - 1] + tsg_tot[n_sg - 1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        a.offsets[a.n_expert] = base_off;
+        if (a.indirect) {
+            a.indirect[0] = a.row_tiles0;
+            a.indirect[1] = base_tile;
+            a.indirect[2] = 1u;
+            a.indirect[3] = a.row_tiles1;
+            a.indirect[4] = base_tile;
+            a.indirect[5] = 1u;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = tid; s < a.n_slots; s += nt) {
@@ -491,11 +641,18 @@ kernel void k_argmax(constant ArgmaxArgs& a [[buffer(0)]],
     threadgroup uint bi[32];
     float v = -INFINITY;
     uint idx = 0;
-    for (uint i = tid; i < a.n; i += nt) {
-        if (a.x[i] > v) {
-            v = a.x[i];
-            idx = i;
-        }
+    const uint n4 = a.n >> 2;
+    device const float4* x4 = (device const float4*)a.x;
+    for (uint i = tid; i < n4; i += nt) {
+        const float4 f = x4[i];
+        const uint b = i << 2;
+        if (f.x > v) { v = f.x; idx = b; }
+        if (f.y > v) { v = f.y; idx = b + 1; }
+        if (f.z > v) { v = f.z; idx = b + 2; }
+        if (f.w > v) { v = f.w; idx = b + 3; }
+    }
+    for (uint i = (n4 << 2) + tid; i < a.n; i += nt) {
+        if (a.x[i] > v) { v = a.x[i]; idx = i; }
     }
     for (uint off = 16; off > 0; off >>= 1) {
         const float ov = simd_shuffle_down(v, off);
@@ -528,5 +685,9 @@ struct CopyArgs {
 };
 
 kernel void k_copy(constant CopyArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if ((a.n & 3u) == 0u) {
+        if (i < (a.n >> 2)) ((device float4*)a.y)[i] = ((device const float4*)a.x)[i];
+        return;
+    }
     if (i < a.n) a.y[i] = a.x[i];
 }

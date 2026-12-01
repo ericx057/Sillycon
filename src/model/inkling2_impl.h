@@ -62,7 +62,7 @@ struct Inkling2Acts {
     gpu_ptr mix[4], ctrl_out[4], msg[4], ctrl_norm[4], ctrl_down[4], ctrl_gain[4], ctrl_forget[4], normed[3];
     gpu_ptr q, k, v, r, gate, sink, k_taps, v_taps, attn_out, partial, o, ffn_mix, ffn_normed;
     gpu_ptr router_logits, expert_ids, expert_weights, gate_up, act, expert_out, ffn_out, logits;
-    gpu_ptr row_map, expert_off;
+    gpu_ptr row_map, expert_off, moe_tiles, moe_indirect;
 };
 
 struct Inkling2Slot {
@@ -116,6 +116,7 @@ struct Inkling2Runner::Impl {
     void encode_norm(GpuEncoder& e, std::initializer_list<kargs::NormDesc> descs, float eps, uint32_t n_tok = 1);
     void encode_copy(GpuEncoder& e, gpu_ptr src, gpu_ptr dst, uint32_t n);
     void encode_forward(GpuEncoder& e, uint32_t pos, uint32_t n_tok);
+    Result<uint32_t> prefill_tokens(const uint32_t* tokens, size_t count, uint32_t pos, std::vector<float>* logits);
     Result<uint32_t> finish(GpuEncoder& e, uint32_t last, std::vector<float>* logits,
                             std::chrono::steady_clock::time_point wall0);
 };
