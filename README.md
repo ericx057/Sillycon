@@ -46,10 +46,10 @@ Apple M4 Pro, 24 GB. Prefill: 512-token prompt. Decode: 128 tokens, greedy. tok/
 
 | Model | Prefill Sillycon | Prefill llama.cpp | Prefill Ollama | Decode Sillycon | Decode llama.cpp | Decode Ollama |
 |---|---|---|---|---|---|---|
-| Inkling-2-Mini (MoE 128x1.8B, Q4_K_M) | 312.97 | 259.74 | - | 33.84 | 25.99 | - |
-| Qwen3-0.6B (MXFP4) | 4183.77 | 4939.38 | 4693.34 | 181.60 | 228.47 | 201.96 |
-| Llama-3.2-1B (MXFP4) | 2282.21 | 2677.05 | 2575.72 | 132.44 | 160.17 | 150.34 |
-| Granite-3.1-1B-A400M (MoE, MXFP4) | 4221.77 | 5209.14 | 4665.06 | 205.87 | 219.17 | 209.27 |
+| Inkling-2-Mini (MoE 128x1.8B, Q4_K_M) | 365.92 | 265.68 | 204.32 | 32.88 | 26.05 | 27.31 |
+| Qwen3-0.6B (Q8_0) | 5264.89 | 4944.23 | 4648.31 | 244.26 | 217.27 | 211.39 |
+| Llama-3.2-1B (Q8_0) | 2711.97 | 2694.82 | 2576.16 | 163.84 | 156.74 | 154.31 |
+| Granite-3.1-1B-A400M (MoE, Q8_0) | 5343.62 | 5203.06 | 4676.69 | 292.81 | 216.70 | 213.14 |
 
 Reproduce with `bench/run.sh`; compare logits with `bench/compare_logits.py`.
 

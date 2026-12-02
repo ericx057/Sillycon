@@ -2,6 +2,7 @@ struct NormDesc {
     device const float* x;
     device float* y;
     device const float* w;
+    ulong y_half;
 };
 
 struct NormArgs {
@@ -32,6 +33,11 @@ kernel void k_rmsnorm(constant NormArgs& a [[buffer(0)]],
             ss += dot(v, v);
         }
         const float scale = rsqrt(tg_sum(ss, scratch, tid, nt) / float(a.n) + a.eps);
+        if (d.y_half) {
+            device half4* yh = (device half4*)((device half*)d.y + ulong(tg.y) * (a.y_stride ? a.y_stride : a.n));
+            for (uint i = tid; i < n4; i += nt) yh[i] = half4(x4[i] * scale * (w4 ? w4[i] : float4(1.0f)));
+            return;
+        }
         if (w4) {
             for (uint i = tid; i < n4; i += nt) y4[i] = x4[i] * scale * w4[i];
         } else {
@@ -84,25 +90,17 @@ struct HeadNormDesc {
 
 struct HeadNormArgs {
     uint n_desc;
-    uint _pad[3];
+    uint n_tok;
+    uint tok_per_tg;
+    uint _pad;
     HeadNormDesc d[6];
 };
 
-kernel void k_head_norm(constant HeadNormArgs& a [[buffer(0)]],
-                        uint2 tg2 [[threadgroup_position_in_grid]],
-                        uint tid [[thread_index_in_threadgroup]],
-                        uint2 nt2 [[threads_per_threadgroup]]) {
-    const uint nt = nt2.x;
-    threadgroup float scratch[32];
-    threadgroup float rot[KV_MAX_HEAD_DIM];
-    const uint tg = tg2.x;
-    uint di = 0;
-    while (di + 1 < a.n_desc && tg >= a.d[di + 1].head0) ++di;
-    constant HeadNormDesc& d = a.d[di];
-    const uint head = tg - d.head0;
-    const uint pos = d.pos + tg2.y;
+inline void head_norm_one(constant HeadNormDesc& d, uint head, uint tok, uint tid, uint nt,
+                          threadgroup float* scratch, threadgroup float* rot) {
+    const uint pos = d.pos + tok;
     const ulong slot = d.ring ? pos % d.ring : pos;
-    device float* xt = d.x + ulong(tg2.y) * d.x_tok;
+    device float* xt = d.x + ulong(tok) * d.x_tok;
     device half* cache = (device half*)((device uchar*)d.cache + slot * d.cache_tok);
     device half* cache_scale = (device half*)((device uchar*)d.cache_scale + slot * d.scale_tok);
     const ulong base = ulong(head) * d.head_dim;
@@ -182,6 +180,25 @@ kernel void k_head_norm(constant HeadNormArgs& a [[buffer(0)]],
         codes[p] = uchar(tq4_encode(rot[2 * p] * inv) | (tq4_encode(rot[2 * p + 1] * inv) << 4));
     }
     if (tid == 0) cache_scale[head] = half(s);
+}
+
+kernel void k_head_norm(constant HeadNormArgs& a [[buffer(0)]],
+                        uint2 tg2 [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint2 nt2 [[threads_per_threadgroup]]) {
+    threadgroup float scratch[32];
+    threadgroup float rot[KV_MAX_HEAD_DIM];
+    const uint tg = tg2.x;
+    uint di = 0;
+    while (di + 1 < a.n_desc && tg >= a.d[di + 1].head0) ++di;
+    constant HeadNormDesc& d = a.d[di];
+    const uint per = max(a.tok_per_tg, 1u);
+    const uint t0 = tg2.y * per;
+    const uint t1 = a.tok_per_tg ? min(t0 + per, a.n_tok) : t0 + 1;
+    for (uint t = t0; t < t1; ++t) {
+        if (t != t0) threadgroup_barrier(mem_flags::mem_threadgroup);
+        head_norm_one(d, tg - d.head0, t, tid, nt2.x, scratch, rot);
+    }
 }
 
 constant constexpr uint CONV_MAX_LEN = 8;

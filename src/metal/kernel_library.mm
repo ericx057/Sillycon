@@ -44,6 +44,10 @@ uint32_t unit_elems(uint32_t type) {
     }
 }
 
+uint32_t desc_rows(const kargs::GemvDesc& d) {
+    return d.w_up ? gemv_rows(d.type) / 2 : gemv_rows(d.type);
+}
+
 uint32_t lanes_per_row(uint32_t type, uint32_t rows, uint32_t n_mats, uint32_t cols) {
     const uint32_t units = cols / unit_elems(type);
     uint32_t lpr = 1;
@@ -93,7 +97,7 @@ Result<std::unique_ptr<KernelLibrary>> KernelLibrary::create(void* mtl_device, v
         const size_t n_base = size_t(Kernel::Count);
         const size_t n_wt = out->gemv_pipelines_.size();
         const size_t n_ap = out->attn_prefill_pipelines_.size();
-        const size_t total = n_base + 3 * n_wt + n_ap;
+        const size_t total = n_base + 4 * n_wt + n_ap;
         std::atomic<bool> failed{false};
         std::mutex err_mu;
         std::string err_msg;
@@ -134,8 +138,10 @@ Result<std::unique_ptr<KernelLibrary>> KernelLibrary::create(void* mtl_device, v
                     MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
                     const uint32_t type = kargs::kWeightTypes[i];
                     const uint32_t rows = gemv_rows(type);
+                    const bool xh = false;
                     [fc setConstantValue:&type type:MTLDataTypeUInt atIndex:0];
                     [fc setConstantValue:&rows type:MTLDataTypeUInt atIndex:1];
+                    [fc setConstantValue:&xh type:MTLDataTypeBool atIndex:3];
                     id<MTLFunction> gfn = [lib newFunctionWithName:@"k_gemm" constantValues:fc error:&local_err];
                     if (!gfn) { (*record_err_ptr)("missing kernel k_gemm"); return; }
                     id<MTLComputePipelineState> gps = [dev newComputePipelineStateWithFunction:gfn error:&local_err];
@@ -153,8 +159,22 @@ Result<std::unique_ptr<KernelLibrary>> KernelLibrary::create(void* mtl_device, v
                     id<MTLComputePipelineState> gps = [dev newComputePipelineStateWithFunction:gfn error:&local_err];
                     if (!gps) { (*record_err_ptr)("gemm32 pipeline failed for weight type " + std::to_string(type)); return; }
                     raw_out->gemm32_pipelines_[i] = (__bridge_retained void*)gps;
-                } else {
+                } else if (idx < n_base + 4 * n_wt) {
                     const size_t i = idx - n_base - 3 * n_wt;
+                    MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
+                    const uint32_t type = kargs::kWeightTypes[i];
+                    const uint32_t rows = gemv_rows(type);
+                    const bool xh = true;
+                    [fc setConstantValue:&type type:MTLDataTypeUInt atIndex:0];
+                    [fc setConstantValue:&rows type:MTLDataTypeUInt atIndex:1];
+                    [fc setConstantValue:&xh type:MTLDataTypeBool atIndex:3];
+                    id<MTLFunction> gfn = [lib newFunctionWithName:@"k_gemm" constantValues:fc error:&local_err];
+                    if (!gfn) { (*record_err_ptr)("missing kernel k_gemm"); return; }
+                    id<MTLComputePipelineState> gps = [dev newComputePipelineStateWithFunction:gfn error:&local_err];
+                    if (!gps) { (*record_err_ptr)("gemm half pipeline failed for weight type " + std::to_string(type)); return; }
+                    raw_out->gemmh_pipelines_[i] = (__bridge_retained void*)gps;
+                } else {
+                    const size_t i = idx - n_base - 4 * n_wt;
                     MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
                     const uint32_t hd = kargs::kAttnPrefillHeadDims[i];
                     [fc setConstantValue:&hd type:MTLDataTypeUInt atIndex:2];
@@ -182,6 +202,9 @@ KernelLibrary::~KernelLibrary() {
     for (void* p : gemm_pipelines_) {
         if (p) CFRelease(p);
     }
+    for (void* p : gemmh_pipelines_) {
+        if (p) CFRelease(p);
+    }
     for (void* p : gemm32_pipelines_) {
         if (p) CFRelease(p);
     }
@@ -201,6 +224,7 @@ GpuEncoder::GpuEncoder(const KernelLibrary& lib) : lib_(lib) {
     @autoreleasepool {
         id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)lib.queue();
         id<MTLCommandBuffer> cb = [q commandBufferWithUnretainedReferences];
+        if (lib.event_value() > 0) [cb encodeWaitForEvent:(__bridge id<MTLEvent>)lib.event() value:lib.event_value()];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         cmd_ = (__bridge_retained void*)cb;
         enc_ = (__bridge_retained void*)enc;
@@ -260,7 +284,7 @@ void GpuEncoder::gemv(const kargs::GemvDesc* descs, size_t count) {
         for (uint32_t j = 0; j < batch.n_desc; ++j) {
             max_lpr = std::max(max_lpr, batch.d[j].lanes_per_row);
             const uint32_t grid_mats = std::max(1u, batch.d[j].n_mats);
-            const uint32_t per64 = std::max(1u, 64u / batch.d[j].lanes_per_row) * gemv_rows(batch.d[j].type);
+            const uint32_t per64 = std::max(1u, 64u / batch.d[j].lanes_per_row) * desc_rows(batch.d[j]);
             tiles_64 += (batch.d[j].rows + per64 - 1) / per64 * grid_mats;
         }
         uint32_t nt = kargs::kGemvThreads;
@@ -270,7 +294,7 @@ void GpuEncoder::gemv(const kargs::GemvDesc* descs, size_t count) {
             auto& dj = batch.d[j];
             dj.tile0 = tiles;
             const uint32_t grid_mats = std::max(1u, dj.n_mats);
-            const uint32_t rows_per_tile = (nt / dj.lanes_per_row) * gemv_rows(dj.type);
+            const uint32_t rows_per_tile = (nt / dj.lanes_per_row) * desc_rows(dj);
             tiles += (dj.rows + rows_per_tile - 1) / rows_per_tile * grid_mats;
         }
         const size_t bytes = offsetof(kargs::GemvArgs, d) + batch.n_desc * sizeof(kargs::GemvDesc);
@@ -282,6 +306,7 @@ void GpuEncoder::gemv(const kargs::GemvDesc* descs, size_t count) {
         if (batch.n_desc == kargs::kGemvMaxDesc || (batch.n_desc > 0 && batch.d[0].type != d.type)) submit(false);
         const uint32_t grid_mats = std::max(1u, d.n_mats);
         d.lanes_per_row = lanes_per_row(d.type, d.rows, grid_mats, d.cols);
+        if (d.w_up) d.lanes_per_row = std::min(32u, d.lanes_per_row);
         batch.d[batch.n_desc++] = d;
     }
     if (batch.n_desc > 0) submit(true);
@@ -295,14 +320,12 @@ void* KernelLibrary::attn_prefill_pipeline(uint32_t head_dim) const {
 }
 
 size_t KernelLibrary::attn_prefill_tg_bytes(uint32_t head_dim) {
-    const size_t kv = size_t(kargs::kAttnPrefillBQ) * head_dim * sizeof(uint16_t);
-    const size_t ss_sd = 4096 + 1024;
-    return 2 * kv + ss_sd;
+    return std::max(kargs::kAttnPrefillBQ, 2 * kargs::kAttnPrefillBK) * size_t(head_dim) * sizeof(uint16_t);
 }
 
-void* KernelLibrary::gemm_pipeline(uint32_t weight_type) const {
+void* KernelLibrary::gemm_pipeline(uint32_t weight_type, bool x_half) const {
     for (size_t i = 0; i < std::size(kargs::kWeightTypes); ++i) {
-        if (kargs::kWeightTypes[i] == weight_type) return gemm_pipelines_[i];
+        if (kargs::kWeightTypes[i] == weight_type) return x_half ? gemmh_pipelines_[i] : gemm_pipelines_[i];
     }
     return nullptr;
 }
@@ -320,7 +343,8 @@ void GpuEncoder::gemm(const kargs::GemmDesc* descs, size_t count) {
     auto submit = [&](bool barrier) {
         const bool use32 = batch.d[0].n_tok <= kargs::kGemmBN32 && batch.d[0].n_mats == 0;
         const size_t bytes = offsetof(kargs::GemmArgs, d) + batch.n_desc * sizeof(kargs::GemmDesc);
-        void* pipe = use32 ? lib_.gemm32_pipeline(batch.d[0].type) : lib_.gemm_pipeline(batch.d[0].type);
+        const bool xh = (batch.d[0].flags & kargs::kGemmXHalf) != 0;
+        void* pipe = use32 ? lib_.gemm32_pipeline(batch.d[0].type) : lib_.gemm_pipeline(batch.d[0].type, xh);
         const uint32_t th = use32 ? kargs::kGemmThreads32 : kargs::kGemmThreads;
         dispatch_pipeline(pipe, &batch, bytes, {tiles}, {th}, barrier);
         batch.n_desc = 0;
@@ -331,11 +355,13 @@ void GpuEncoder::gemm(const kargs::GemmDesc* descs, size_t count) {
         const bool cur32 = d.n_tok <= kargs::kGemmBN32 && d.n_mats == 0;
         const bool prev32 = batch.n_desc > 0 && batch.d[0].n_tok <= kargs::kGemmBN32 && batch.d[0].n_mats == 0;
         if (batch.n_desc == kargs::kGemmMaxDesc ||
-            (batch.n_desc > 0 && (batch.d[0].type != d.type || cur32 != prev32))) {
+            (batch.n_desc > 0 && (batch.d[0].type != d.type || cur32 != prev32 ||
+                                  ((batch.d[0].flags ^ d.flags) & kargs::kGemmXHalf) != 0))) {
             submit(false);
         }
         const uint32_t bn = cur32 ? kargs::kGemmBN32 : kargs::kGemmBN;
-        d.row_tiles = (d.rows + kargs::kGemmBM - 1) / kargs::kGemmBM;
+        const uint32_t bm = (d.flags & kargs::kGemmGlu) ? kargs::kGemmBM / 2 : kargs::kGemmBM;
+        d.row_tiles = (d.rows + bm - 1) / bm;
         d.tile0 = tiles;
         tiles += d.row_tiles * ((d.n_tok + bn - 1) / bn) * std::max(1u, d.n_mats);
         batch.d[batch.n_desc++] = d;
@@ -350,7 +376,8 @@ void GpuEncoder::gemm_indirect(const kargs::GemmDesc* descs, size_t count, void*
     uint32_t row_tiles = 0;
     auto submit = [&](bool barrier) {
         const size_t bytes = offsetof(kargs::GemmArgs, d) + batch.n_desc * sizeof(kargs::GemmDesc);
-        void* pipe = use32 ? lib_.gemm32_pipeline(batch.d[0].type) : lib_.gemm_pipeline(batch.d[0].type);
+        const bool xh = (batch.d[0].flags & kargs::kGemmXHalf) != 0;
+        void* pipe = use32 ? lib_.gemm32_pipeline(batch.d[0].type) : lib_.gemm_pipeline(batch.d[0].type, xh);
         const uint32_t th = use32 ? kargs::kGemmThreads32 : kargs::kGemmThreads;
         dispatch_indirect(pipe, &batch, bytes, indirect_buf, indirect_offset, {th}, barrier);
         batch.n_desc = 0;
@@ -358,7 +385,9 @@ void GpuEncoder::gemm_indirect(const kargs::GemmDesc* descs, size_t count, void*
     };
     for (size_t i = 0; i < count; ++i) {
         kargs::GemmDesc d = descs[i];
-        if (batch.n_desc == kargs::kGemmMaxDesc || (batch.n_desc > 0 && batch.d[0].type != d.type)) submit(false);
+        if (batch.n_desc == kargs::kGemmMaxDesc ||
+            (batch.n_desc > 0 && (batch.d[0].type != d.type || ((batch.d[0].flags ^ d.flags) & kargs::kGemmXHalf) != 0)))
+            submit(false);
         d.row_tiles = (d.rows + kargs::kGemmBM - 1) / kargs::kGemmBM;
         d.tile0 = row_tiles;
         row_tiles += d.row_tiles;
@@ -367,7 +396,7 @@ void GpuEncoder::gemm_indirect(const kargs::GemmDesc* descs, size_t count, void*
     if (batch.n_desc > 0) submit(true);
 }
 
-void GpuEncoder::flush() {
+void GpuEncoder::flush(void* wait_event, uint64_t wait_value) {
     @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)enc_;
         [enc endEncoding];
@@ -385,20 +414,31 @@ void GpuEncoder::flush() {
         id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)lib_.queue();
         id<MTLCommandBuffer> next = [q commandBufferWithUnretainedReferences];
         [next encodeWaitForEvent:ev value:value];
+        if (wait_event) [next encodeWaitForEvent:(__bridge id<MTLEvent>)wait_event value:wait_value];
         cmd_ = (__bridge_retained void*)next;
         enc_ = (__bridge_retained void*)[next computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         last_pipeline_ = nullptr;
     }
 }
 
-Result<double> GpuEncoder::commit_and_wait() {
+void GpuEncoder::commit() {
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)enc_;
     [enc endEncoding];
     CFRelease(enc_);
     enc_ = nullptr;
     id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd_;
+    [cb encodeSignalEvent:(__bridge id<MTLEvent>)lib_.event() value:lib_.next_event_value()];
     [cb commit];
-    [cb waitUntilCompleted];
+}
+
+Result<double> GpuEncoder::wait(bool spin) {
+    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cmd_;
+    if (spin) {
+        while (cb.status < MTLCommandBufferStatusCompleted) {
+        }
+    } else {
+        [cb waitUntilCompleted];
+    }
     if (cb.status != MTLCommandBufferStatusCompleted) {
         return err(std::string("GPU command buffer failed: ") +
                    (cb.error ? [[cb.error localizedDescription] UTF8String] : "unknown"));

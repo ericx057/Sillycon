@@ -365,6 +365,7 @@ inline float glu_apply(uint op, float g, float u, float alpha, float beta) {
 
 inline float tg_sum(float v, threadgroup float* scratch, uint tid, uint n_threads) {
     v = simd_sum(v);
+    if (n_threads <= 32) return v;
     if (tid % 32 == 0) scratch[tid / 32] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float t = 0.0f;

@@ -20,7 +20,7 @@ struct AttnArgs {
     uint kv_quant;
     uint window;
     uint n_tok;
-    uint _pad;
+    uint out_half;
     device const float* sink;
     device const float* gate;
     device float* out;
@@ -321,10 +321,10 @@ kernel void k_attn_decode_gqa(constant AttnArgs& a [[buffer(0)]],
 }
 
 constant uint FC_HEAD_DIM [[function_constant(2)]];
-constant constexpr uint FA_BQ = 32;
-constant constexpr uint FA_BK = 32;
+constant constexpr uint FA_BQ = 64;
+constant constexpr uint FA_BK = 64;
 constant constexpr uint FA_MAX_D = 128;
-constant constexpr uint FA_SG = 4;
+constant constexpr uint FA_SG = FA_BQ / 8;
 constant constexpr uint FA_THREADS = FA_SG * 32;
 constant constexpr uint FA_MAX_KT = FA_MAX_D / 8;
 
@@ -349,19 +349,11 @@ kernel void k_attn_prefill(constant AttnArgs& a [[buffer(0)]],
     const uint hd = FC_HEAD_DIM;
     const uint hd4 = hd >> 2;
     const uint n_kt = hd >> 3;
-    const bool q_in_regs = FC_HEAD_DIM <= 64u;
 
     threadgroup half* sk = (threadgroup half*)tg_mem;
-    threadgroup half* sv = q_in_regs ? (sk + FA_BK * hd) : sk;
-    threadgroup half* sq = q_in_regs ? sk : (sk + FA_BK * hd);
-    threadgroup float* ss_all = (threadgroup float*)(sk + 2 * FA_BK * hd);
-    threadgroup float* sd_all = ss_all + FA_SG * 8 * FA_BK;
+    threadgroup half* sv = sk + FA_BK * hd;
 
-    threadgroup float* ss_sg = ss_all + sg * (8 * FA_BK);
-    threadgroup half* sp_sg = (threadgroup half*)ss_sg;
-    threadgroup float* sd_sg = sd_all + sg * 64;
-
-    const uint h = tgp.y, q0 = tgp.x * FA_BQ;
+    const uint h = tgp.y, q0 = ((a.n_tok + FA_BQ - 1) / FA_BQ - 1 - tgp.x) * FA_BQ;
     const uint kvh = h / (a.n_head / a.n_head_kv);
     const uint nq = min(FA_BQ, a.n_tok - q0);
     const uint hi = a.pos + q0 + nq - 1;
@@ -377,20 +369,25 @@ kernel void k_attn_prefill(constant AttnArgs& a [[buffer(0)]],
             device const float4* qp = (device const float4*)(a.q + (ulong(q0 + r) * a.n_head + h) * hd);
             v = half4(qp[c4] * qscale);
         }
-        ((threadgroup half4*)sq)[e] = v;
+        ((threadgroup half4*)sk)[e] = v;
     }
-    for (uint e = tid; e < FA_SG * 64; e += FA_THREADS) sd_all[e] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_half8x8 mq[FA_MAX_KT];
+    #pragma unroll
+    for (uint k = 0; k < FA_MAX_KT; ++k) {
+        if (k >= n_kt) break;
+        simdgroup_load(mq[k], sk + (sg * 8) * hd + k * 8, hd);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    simdgroup_half8x8 mq_reg[8];
-    if (q_in_regs) {
-        #pragma unroll
-        for (uint k = 0; k < 8; ++k) {
-            if (k >= n_kt) break;
-            simdgroup_load(mq_reg[k], sq + (sg * 8) * hd + k * 8, hd);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) + ((lane >> 1) & 3);
+    const uint fn = (qid & 2) * 2 + (lane & 1) * 2;
+    const uint row = sg * 8 + fm;
+    const uint qpos = a.pos + q0 + row;
+    const uint qlo = fa_lo(a, qpos);
+    const bool row_ok = row < nq;
+    device const float* rel_cf = rel ? a.rel_coef + (ulong(q0 + row) * a.n_head + h) * a.n_rel : nullptr;
 
     simdgroup_float8x8 o[FA_MAX_KT];
     #pragma unroll
@@ -398,177 +395,130 @@ kernel void k_attn_prefill(constant AttnArgs& a [[buffer(0)]],
         if (k >= n_kt) break;
         o[k] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
-    float m[8], l[8];
-    #pragma unroll
-    for (uint i = 0; i < 8; ++i) {
-        m[i] = -INFINITY;
-        l[i] = 0.0f;
-    }
+    float m = -INFINITY, l = 0.0f;
 
     for (uint kb = lo; kb <= hi; kb += FA_BK) {
-        if (q_in_regs) {
-            for (uint e = tid; e < FA_BK * hd4; e += FA_THREADS) {
-                const uint r = e / hd4;
-                const uint c4 = e - r * hd4;
-                const uint p = kb + r;
-                half4 kv = half4(0.0h), vv = half4(0.0h);
-                if (p <= hi) {
-                    const ulong slot = a.ring ? (p % a.ring) : p;
-                    const ulong base = (slot * a.n_head_kv + kvh) * hd;
-                    kv = ((device const half4*)(a.k_cache + base))[c4];
-                    vv = ((device const half4*)(a.v_cache + base))[c4];
-                }
-                ((threadgroup half4*)sk)[e] = kv;
-                ((threadgroup half4*)sv)[e] = vv;
+        for (uint e = tid; e < FA_BK * hd4; e += FA_THREADS) {
+            const uint r = e / hd4;
+            const uint c4 = e - r * hd4;
+            const uint p = kb + r;
+            half4 kv = half4(0.0h), vv = half4(0.0h);
+            if (p <= hi) {
+                const ulong slot = a.ring ? (p % a.ring) : p;
+                const ulong base = (slot * a.n_head_kv + kvh) * hd;
+                kv = ((device const half4*)(a.k_cache + base))[c4];
+                vv = ((device const half4*)(a.v_cache + base))[c4];
             }
-        } else {
-            for (uint e = tid; e < FA_BK * hd4; e += FA_THREADS) {
-                const uint r = e / hd4;
-                const uint c4 = e - r * hd4;
-                const uint p = kb + r;
-                half4 kv = half4(0.0h);
-                if (p <= hi) {
-                    const ulong slot = a.ring ? (p % a.ring) : p;
-                    kv = ((device const half4*)(a.k_cache + (slot * a.n_head_kv + kvh) * hd))[c4];
-                }
-                ((threadgroup half4*)sk)[e] = kv;
-            }
+            ((threadgroup half4*)sk)[e] = kv;
+            ((threadgroup half4*)sv)[e] = vv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 s_acc[FA_BK / 8];
         #pragma unroll
         for (uint kt = 0; kt < FA_BK / 8; ++kt) s_acc[kt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        if (q_in_regs) {
-            #pragma unroll
-            for (uint k = 0; k < 8; ++k) {
-                if (k >= n_kt) break;
-                #pragma unroll
-                for (uint kt = 0; kt < FA_BK / 8; ++kt) {
-                    simdgroup_half8x8 mk;
-                    simdgroup_load(mk, sk + (kt * 8) * hd + k * 8, hd, 0, true);
-                    simdgroup_multiply_accumulate(s_acc[kt], mq_reg[k], mk, s_acc[kt]);
-                }
-            }
-        } else {
-            #pragma unroll
-            for (uint k = 0; k < FA_MAX_KT; ++k) {
-                if (k >= n_kt) break;
-                simdgroup_half8x8 mq;
-                simdgroup_load(mq, sq + (sg * 8) * hd + k * 8, hd);
-                #pragma unroll
-                for (uint kt = 0; kt < FA_BK / 8; ++kt) {
-                    simdgroup_half8x8 mk;
-                    simdgroup_load(mk, sk + (kt * 8) * hd + k * 8, hd, 0, true);
-                    simdgroup_multiply_accumulate(s_acc[kt], mq, mk, s_acc[kt]);
-                }
-            }
-        }
         #pragma unroll
-        for (uint kt = 0; kt < FA_BK / 8; ++kt) simdgroup_store(s_acc[kt], ss_sg + kt * 8, FA_BK);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-
-        bool need_scale = false;
-        const uint p = kb + lane;
-        #pragma unroll
-        for (uint i = 0; i < 8; ++i) {
-            const uint r = sg * 8 + i;
-            const uint qpos = a.pos + q0 + r;
-            const uint qlo = fa_lo(a, qpos);
-            const bool ok = r < nq && p <= qpos && p >= qlo;
-            float s = ok ? ss_sg[i * FA_BK + lane] : -INFINITY;
-            if (rel && ok) {
-                s += fa_rel_ptr(a, qpos - p, a.rel_coef + (ulong(q0 + r) * a.n_head + h) * a.n_rel) * ATTN_LOG2E;
+        for (uint k = 0; k < FA_MAX_KT; ++k) {
+            if (k >= n_kt) break;
+            #pragma unroll
+            for (uint kt = 0; kt < FA_BK / 8; ++kt) {
+                simdgroup_half8x8 mk;
+                simdgroup_load(mk, sk + (kt * 8) * hd + k * 8, hd, 0, true);
+                simdgroup_multiply_accumulate(s_acc[kt], mq[k], mk, s_acc[kt]);
             }
-            const float m_new = max(m[i], simd_max(s));
-            const bool empty = m_new == -INFINITY;
-            const float corr = (empty || m_new == m[i]) ? 1.0f : exp2(m[i] - m_new);
-            if (corr != 1.0f) need_scale = true;
-            const float ex = empty ? 0.0f : exp2(s - m_new);
-            l[i] = fma(l[i], corr, simd_sum(ex));
-            m[i] = m_new;
-            sp_sg[i * FA_BK + lane] = half(ex);
-            if (lane == 0) sd_sg[i * 9] = corr;
-        }
-        if (!q_in_regs) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint e = tid; e < FA_BK * hd4; e += FA_THREADS) {
-                const uint r = e / hd4;
-                const uint c4 = e - r * hd4;
-                const uint p = kb + r;
-                half4 vv = half4(0.0h);
-                if (p <= hi) {
-                    const ulong slot = a.ring ? (p % a.ring) : p;
-                    vv = ((device const half4*)(a.v_cache + (slot * a.n_head_kv + kvh) * hd))[c4];
-                }
-                ((threadgroup half4*)sv)[e] = vv;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        } else {
-            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        if (need_scale) {
-            simdgroup_float8x8 dg;
-            simdgroup_load(dg, sd_sg, 8);
+        float sv8[FA_BK / 4];
+        float mx = -INFINITY;
+        const bool full = row_ok && kb + FA_BK - 1 <= qpos && kb >= qlo && !rel;
+        #pragma unroll
+        for (uint kt = 0; kt < FA_BK / 8; ++kt) {
+            const float2 e = *(thread float2*)&s_acc[kt].thread_elements();
             #pragma unroll
-            for (uint k = 0; k < FA_MAX_KT; ++k) {
-                if (k >= n_kt) break;
-                simdgroup_multiply(o[k], dg, o[k]);
+            for (uint c = 0; c < 2; ++c) {
+                float sc = e[c];
+                if (!full) {
+                    const uint p = kb + kt * 8 + fn + c;
+                    const bool ok = row_ok && p <= qpos && p >= qlo;
+                    sc = ok ? sc : -INFINITY;
+                    if (rel && ok) sc += fa_rel_ptr(a, qpos - p, rel_cf) * ATTN_LOG2E;
+                }
+                sv8[kt * 2 + c] = sc;
+                mx = max(mx, sc);
             }
+        }
+        mx = max(mx, simd_shuffle_xor(mx, ushort(1)));
+        mx = max(mx, simd_shuffle_xor(mx, ushort(8)));
+        const float m_new = max(m, mx);
+        const bool empty = m_new == -INFINITY;
+        const float corr = empty ? 1.0f : exp2(m - m_new);
+        float sum = 0.0f;
+        simdgroup_half8x8 mp[FA_BK / 8];
+        #pragma unroll
+        for (uint kt = 0; kt < FA_BK / 8; ++kt) {
+            const float e0 = empty ? 0.0f : exp2(sv8[kt * 2] - m_new);
+            const float e1 = empty ? 0.0f : exp2(sv8[kt * 2 + 1] - m_new);
+            sum += e0 + e1;
+            *(thread half2*)&mp[kt].thread_elements() = half2(e0, e1);
+        }
+        sum += simd_shuffle_xor(sum, ushort(1));
+        sum += simd_shuffle_xor(sum, ushort(8));
+        l = fma(l, corr, sum);
+        m = m_new;
+        #pragma unroll
+        for (uint k = 0; k < FA_MAX_KT; ++k) {
+            if (k >= n_kt) break;
+            *(thread float2*)&o[k].thread_elements() *= corr;
         }
         #pragma unroll
         for (uint kk = 0; kk < FA_BK / 8; ++kk) {
-            simdgroup_half8x8 mp;
-            simdgroup_load(mp, sp_sg + kk * 8, FA_BK);
             #pragma unroll
             for (uint k = 0; k < FA_MAX_KT; ++k) {
                 if (k >= n_kt) break;
                 simdgroup_half8x8 mv;
                 simdgroup_load(mv, sv + (kk * 8) * hd + k * 8, hd);
-                simdgroup_multiply_accumulate(o[k], mp, mv, o[k]);
+                simdgroup_multiply_accumulate(o[k], mp[kk], mv, o[k]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    #pragma unroll
-    for (uint k = 0; k < FA_MAX_KT; ++k) {
-        if (k >= n_kt) break;
-        simdgroup_store(o[k], tg_mem + (sg * 8) * hd + k * 8, hd);
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint i = 0; i < 8; ++i) {
-        const uint r = sg * 8 + i;
-        if (r >= nq) break;
-        const ulong row_idx = ulong(q0 + r) * a.n_head + h;
-        threadgroup const float* src = tg_mem + r * hd;
-        if (a.out) {
-            float mi = m[i];
-            float li = l[i];
-            float sc = 1.0f;
-            if (a.sink) {
-                const float sk = a.sink[row_idx] * ATTN_LOG2E;
-                const float mf = max(mi, sk);
-                sc = mi == -INFINITY ? 0.0f : exp2(mi - mf);
-                li = li * sc + exp2(sk - mf);
+    if (!row_ok) return;
+    const ulong row_idx = ulong(q0 + row) * a.n_head + h;
+    if (a.out) {
+        float li = l, sc = 1.0f;
+        if (a.sink) {
+            const float sk_v = a.sink[row_idx] * ATTN_LOG2E;
+            const float mf = max(m, sk_v);
+            sc = m == -INFINITY ? 0.0f : exp2(m - mf);
+            li = li * sc + exp2(sk_v - mf);
+        }
+        const float inv = li > 0.0f ? (sc / li) : 0.0f;
+        device float* dst = a.out + row_idx * hd;
+        device const float* gp = a.gate ? a.gate + row_idx * hd : nullptr;
+        #pragma unroll
+        for (uint k = 0; k < FA_MAX_KT; ++k) {
+            if (k >= n_kt) break;
+            const uint c = k * 8 + fn;
+            float2 v = *(thread float2*)&o[k].thread_elements() * inv;
+            if (gp) v /= 1.0f + exp(-*(device const float2*)(gp + c));
+            if (a.out_half) {
+                *(device half2*)((device half*)a.out + row_idx * hd + c) = half2(v);
+            } else {
+                *(device float2*)(dst + c) = v;
             }
-            const float inv = li > 0.0f ? (sc / li) : 0.0f;
-            device float* dst = a.out + row_idx * hd;
-            device const float* gp = a.gate ? a.gate + row_idx * hd : nullptr;
-            for (uint d = lane; d < hd; d += 32) {
-                const float v = src[d] * inv;
-                dst[d] = gp ? v / (1.0f + exp(-gp[d])) : v;
-            }
-        } else {
-            const uint stride = hd + 4;
-            device float* dst = a.partial + row_idx * stride;
-            for (uint d = lane; d < hd; d += 32) dst[d] = src[d];
-            if (lane == 0) {
-                dst[hd] = m[i] == -INFINITY ? -INFINITY : m[i] * ATTN_LN2;
-                dst[hd + 1] = l[i];
-            }
+        }
+    } else {
+        const uint stride = hd + 4;
+        device float* dst = a.partial + row_idx * stride;
+        #pragma unroll
+        for (uint k = 0; k < FA_MAX_KT; ++k) {
+            if (k >= n_kt) break;
+            *(device float2*)(dst + k * 8 + fn) = *(thread float2*)&o[k].thread_elements();
+        }
+        if (fn == 0) {
+            dst[hd] = m == -INFINITY ? -INFINITY : m * ATTN_LN2;
+            dst[hd + 1] = l;
         }
     }
 }

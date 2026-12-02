@@ -20,7 +20,7 @@ struct GemmDesc {
     uint x_div;
     uint y_map;
     uint n_mats;
-    uint _pad;
+    uint flags;
     device const uint* moe_tiles;
 };
 
@@ -34,6 +34,9 @@ constant constexpr uint GM_BM = 64;
 constant constexpr uint GM_BN = 64;
 constant constexpr uint GM_BK = 32;
 constant constexpr uint GM_THREADS = 256;
+constant bool FC_XHALF [[function_constant(3)]];
+constant constexpr uint GM_GLU = 1;
+constant constexpr uint GM_YHALF = 4;
 
 inline uint gm_blk(uint r, uint k) {
     return ((r >> 3) * (GM_BK / 8) + (k >> 3)) * 64 + (r & 7) * 8 + (k & 7);
@@ -50,6 +53,28 @@ inline void gm_store4(threadgroup half4* dst, thread const float4* v, bool ok) {
         dst[1] = half4(0.0h);
         dst[16] = half4(0.0h);
         dst[17] = half4(0.0h);
+    }
+}
+
+inline void gm_store4h(threadgroup half4* dst, thread const half4* h) {
+    dst[0] = h[0];
+    dst[1] = h[1];
+    dst[16] = h[2];
+    dst[17] = h[3];
+}
+
+inline void gm_load_a(device const uchar* wrow, uint k0, uint lc, thread half4* h) {
+    if (FC_WTYPE == W_Q8_0) {
+        device const uchar* blk = wrow + (k0 >> 5) * 34;
+        const half dd = *(device const half*)blk;
+        device const packed_char4* q = (device const packed_char4*)(blk + 2 + lc * 16);
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) h[i] = half4(char4(q[i])) * dd;
+    } else {
+        float4 v[4];
+        load16(FC_WTYPE, wrow, (k0 >> 4) + lc, v);
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) h[i] = half4(v[i]);
     }
 }
 
@@ -75,19 +100,23 @@ inline void gm_store8_h(threadgroup half4* dst, thread const half4* v, bool ok) 
     }
 }
 
+template <uint NJ = 2>
 inline void gm_mma(thread simdgroup_float8x8* acc, threadgroup const half* sa, threadgroup const half* sb,
                    uint sr, uint sc) {
     #pragma unroll
     for (uint kk = 0; kk < GM_BK; kk += 8) {
-        simdgroup_half8x8 ma[4], mb[2];
+        simdgroup_half8x8 ma[4], mb[NJ];
+        simdgroup_barrier(mem_flags::mem_none);
         #pragma unroll
         for (uint i = 0; i < 4; ++i) simdgroup_load(ma[i], sa + gm_blk(sr + i * 8, kk), 8);
+        simdgroup_barrier(mem_flags::mem_none);
         #pragma unroll
-        for (uint j = 0; j < 2; ++j) simdgroup_load(mb[j], sb + gm_blk(sc + j * 8, kk), 8, 0, true);
+        for (uint j = 0; j < NJ; ++j) simdgroup_load(mb[j], sb + gm_blk(sc + j * 8, kk), 8, 0, true);
+        simdgroup_barrier(mem_flags::mem_none);
         #pragma unroll
         for (uint i = 0; i < 4; ++i) {
             #pragma unroll
-            for (uint j = 0; j < 2; ++j) simdgroup_multiply_accumulate(acc[i * 2 + j], ma[i], mb[j], acc[i * 2 + j]);
+            for (uint j = 0; j < NJ; ++j) simdgroup_multiply_accumulate(acc[i * 2 + j], ma[i], mb[j], acc[i * 2 + j]);
         }
     }
 }
@@ -114,7 +143,7 @@ kernel void k_gemm(constant GemmArgs& a [[buffer(0)]],
         r0 = (tgp.x - d.tile0) * GM_BM;
     } else {
         const uint local = tgp.x - d.tile0;
-        r0 = (local % d.row_tiles) * GM_BM;
+        r0 = (local % d.row_tiles) * ((d.flags & GM_GLU) ? GM_BM / 2 : GM_BM);
         const uint col_tile = local / d.row_tiles;
         const uint tok_tiles = (d.n_tok + GM_BN - 1) / GM_BN;
         mat = d.n_mats ? col_tile / tok_tiles : 0;
@@ -131,22 +160,24 @@ kernel void k_gemm(constant GemmArgs& a [[buffer(0)]],
     const uint lid = tid & (GM_THREADS / 2 - 1);
     const uint lr = FC_WTYPE == W_MXFP4 ? (tid & 63) : (lid >> 1);
     const uint lc = lid & 1;
-    const bool a_ok = r0 + lr < d.rows;
-    device const uchar* wrow = wmat + ulong(min(r0 + lr, d.rows - 1)) * rb;
+    const bool glu = (d.flags & GM_GLU) != 0;
+    const uint ar = glu ? (lr & (GM_BM / 2 - 1)) : lr;
+    device const uchar* wsrc = glu && lr >= GM_BM / 2 ? wmat + d.mat_stride : wmat;
+    device const uchar* wrow = wsrc + ulong(min(r0 + ar, d.rows - 1)) * rb;
 
     const uint lt = lid >> 1;
     const uint lk = (lid & 1) * 16;
-    const bool b_ok = t0 + lt < n_tok;
     const uint xi = base + min(t0 + lt, n_tok - 1);
     const uint xr = d.x_div ? d.row_map[xi] / d.x_div : xi;
     device const float4* xrow = (device const float4*)(d.x + ulong(xr) * d.x_stride + lk);
+    device const half4* xrow_h = (device const half4*)((device const half*)d.x + ulong(xr) * d.x_stride + lk);
 
     threadgroup half4* sa_w = (threadgroup half4*)(sa + gm_blk(lr, FC_WTYPE == W_MXFP4 ? 0 : lc * 16));
     threadgroup half4* sb_w = (threadgroup half4*)(sb + gm_blk(lt, lk));
     threadgroup half4* dst = loads_a ? sa_w : sb_w;
-    const bool ok = loads_a ? a_ok : b_ok;
 
     const uint sr = (sg & 1) * 32, sc = (sg >> 1) * 16;
+    const uint live = t0 + sc >= n_tok ? 0 : (t0 + sc + 8 >= n_tok ? 1 : 2);
     simdgroup_float8x8 acc[8];
     #pragma unroll
     for (uint i = 0; i < 8; ++i) acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -155,47 +186,42 @@ kernel void k_gemm(constant GemmArgs& a [[buffer(0)]],
         if (FC_WTYPE == W_MXFP4) {
             half4 tmp[8];
             if (tid < 64) {
-                if (a_ok) load32_mxfp4_half(wrow, k0 >> 5, tmp);
+                load32_mxfp4_half(wrow, k0 >> 5, tmp);
             } else if (!loads_a) {
-                if (b_ok) {
+                {
                     const uint base4 = k0 >> 2;
                     #pragma unroll
-                    for (uint i = 0; i < 4; ++i) tmp[i] = half4(xrow[base4 + i]);
+                    for (uint i = 0; i < 4; ++i) tmp[i] = FC_XHALF ? xrow_h[base4 + i] : half4(xrow[base4 + i]);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid < 64) {
-                gm_store8_h(sa_w, tmp, a_ok);
+                gm_store8_h(sa_w, tmp, true);
             } else if (!loads_a) {
-                if (b_ok) {
-                    sb_w[0] = tmp[0];
-                    sb_w[1] = tmp[1];
-                    sb_w[16] = tmp[2];
-                    sb_w[17] = tmp[3];
-                } else {
-                    sb_w[0] = half4(0.0h);
-                    sb_w[1] = half4(0.0h);
-                    sb_w[16] = half4(0.0h);
-                    sb_w[17] = half4(0.0h);
-                }
+                sb_w[0] = tmp[0];
+                sb_w[1] = tmp[1];
+                sb_w[16] = tmp[2];
+                sb_w[17] = tmp[3];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
-            float4 v[4];
+            half4 h[4];
             if (loads_a) {
-                if (a_ok) load16(FC_WTYPE, wrow, (k0 >> 4) + lc, v);
+                gm_load_a(wrow, k0, lc, h);
             } else {
-                if (b_ok) {
-                    const uint base4 = k0 >> 2;
-                    #pragma unroll
-                    for (uint i = 0; i < 4; ++i) v[i] = xrow[base4 + i];
-                }
+                const uint base4 = k0 >> 2;
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) h[i] = FC_XHALF ? xrow_h[base4 + i] : half4(xrow[base4 + i]);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            gm_store4(dst, v, ok);
+            gm_store4h(dst, h);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        gm_mma(acc, sa, sb, sr, sc);
+        if (live == 2) {
+            gm_mma(acc, sa, sb, sr, sc);
+        } else if (live == 1) {
+            gm_mma<1>(acc, sa, sb, sr, sc);
+        }
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -207,6 +233,22 @@ kernel void k_gemm(constant GemmArgs& a [[buffer(0)]],
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (glu) {
+        constexpr uint HB = GM_BM / 2;
+        for (uint e = tid; e < HB * GM_BN; e += GM_THREADS) {
+            const uint t = e / HB, r = e % HB;
+            if (t0 + t >= n_tok || r0 + r >= d.rows) continue;
+            const float g = shared[t * GM_BM + r], u = shared[t * GM_BM + HB + r];
+            const float v = g / (1.0f + exp2(-g * 1.4426950408889634f)) * u;
+            const ulong yi = ulong(t0 + t) * d.y_stride + r0 + r;
+            if (d.flags & GM_YHALF) {
+                ((device half*)d.y)[yi] = half(v);
+            } else {
+                d.y[yi] = v;
+            }
+        }
+        return;
+    }
     const float ms = d.mat_scale ? d.mat_scale[mat] : 1.0f;
     for (uint e = tid; e < GM_BM * GM_BN; e += GM_THREADS) {
         const uint t = e / GM_BM, r = e % GM_BM;

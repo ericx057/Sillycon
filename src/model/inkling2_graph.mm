@@ -303,7 +303,7 @@ void Inkling2Runner::Impl::encode_forward(GpuEncoder& e, uint32_t pos, uint32_t 
     encode_mix(e, last, at_tok(a.x, T - 1, n), w.output_res_query.addr, 1, &a.ffn_mix);
 }
 
-Result<uint32_t> Inkling2Runner::Impl::finish(GpuEncoder& e, uint32_t, std::vector<float>* logits,
+Result<uint32_t> Inkling2Runner::Impl::finish(GpuEncoder& e, uint32_t last, std::vector<float>* logits,
                                               std::chrono::steady_clock::time_point wall0) {
     const auto& c = cfg;
     const uint32_t n = c.n_embd;
@@ -311,7 +311,7 @@ Result<uint32_t> Inkling2Runner::Impl::finish(GpuEncoder& e, uint32_t, std::vect
     encode_matmul(e, MatList{{Mat{&w.output, a.ffn_normed, a.logits, c.n_vocab_padded, n}}, 1}, 1);
     e.dispatch(Kernel::Argmax, kargs::ArgmaxArgs{a.logits, a.argmax, c.n_vocab}, {1}, {1024}, false);
 
-    auto gpu_ms = e.commit_and_wait();
+    auto gpu_ms = e.commit_and_wait(last == 0);
     if (!gpu_ms) return gpu_ms.error();
     timing.gpu_ms += gpu_ms.value();
     timing.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall0).count();

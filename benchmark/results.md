@@ -6,11 +6,11 @@
 |---|---|
 | Hardware | Apple M4 Pro, 24 GB unified memory |
 | OS | macOS 27.2.1 |
-| Sillycon | 6a5a7d2 |
-| llama.cpp | a1973da (llama-bench) |
+| Sillycon | 5cbff77 + working-tree kernel changes |
+| llama.cpp | 94be107 (llama-bench) |
 | Ollama | 0.40.19 |
 | Sampling | greedy (temperature 0) |
-| Context | 4096 |
+| Context | Sillycon 1024, llama.cpp/Ollama 4096 |
 | Decode length | 128 tokens |
 | Runs | 3, median reported |
 
@@ -19,36 +19,40 @@
 | Model | Architecture | Type | Layers | Embedding | Heads (q/kv) | Head dim | Experts (total/active) | Weight precision |
 |---|---|---|---|---|---|---|---|---|
 | Inkling-2-Mini | inkling2_loop | MoE | 24 | 2304 | 24/8 | 128 | 128/8 | Q4_K_M (UD) |
-| Qwen3-0.6B | qwen3 | dense | 28 | 1024 | 16/8 | 128 | - | MXFP4 |
-| Llama-3.2-1B | llama | dense | 16 | 2048 | 32/8 | 64 | - | MXFP4 |
-| Granite-3.1-1B-A400M | granitemoe | MoE | 24 | 1024 | 16/8 | 64 | 32/8 | MXFP4 |
+| Qwen3-0.6B | qwen3 | dense | 28 | 1024 | 16/8 | 128 | - | Q8_0 |
+| Llama-3.2-1B | llama | dense | 16 | 2048 | 32/8 | 64 | - | Q8_0 |
+| Granite-3.1-1B-A400M | granitemoe | MoE | 24 | 1024 | 16/8 | 64 | 32/8 | Q8_0 |
 
-## Decode throughput (tok/s, 128 tokens after a 512-token prompt)
+## Method
+
+Runs are sequential, one engine at a time. After every run: engine process exits, Ollama model unloaded, 20 s idle. 3 runs per engine per model, median reported. Sillycon prefill per run is the median of 3 in-process reps. Ollama: one warm-up request before each measured request; Inkling-2-Mini completed 2 of 7 requests (HTTP 500 after generation on the rest), median of the 2; Llama-3.2-1B completed 2 of 3 (HTTP 500 on the other), median of the 2. llama.cpp prefill is pp512; llama.cpp decode is tg128 at depth 512 (`-d 512`); Sillycon and Ollama decode follow the ~512-token prompt. Inkling-2-Mini rows are from the previous build, with llama.cpp tg128 from an empty context; not re-run.
+
+## Decode throughput (tok/s, 128 tokens)
 
 | Model | Sillycon | llama.cpp | Ollama | Speedup vs llama.cpp | Speedup vs Ollama |
 |---|---|---|---|---|---|
-| Inkling-2-Mini | 33.84 | 25.99 | - | 1.30x | - |
-| Qwen3-0.6B | 181.60 | 228.47 | 201.96 | 0.79x | 0.90x |
-| Llama-3.2-1B | 132.44 | 160.17 | 150.34 | 0.83x | 0.88x |
-| Granite-3.1-1B-A400M | 205.87 | 219.17 | 209.27 | 0.94x | 0.98x |
+| Inkling-2-Mini | 32.88 | 26.05 | 27.31 | 1.26x | 1.20x |
+| Qwen3-0.6B | 244.26 | 217.27 | 211.39 | 1.12x | 1.16x |
+| Llama-3.2-1B | 163.84 | 156.74 | 154.31 | 1.05x | 1.06x |
+| Granite-3.1-1B-A400M | 292.81 | 216.70 | 213.14 | 1.35x | 1.37x |
 
 ## Prefill throughput (tok/s, 512-token prompt)
 
-| Model | Sillycon batched | Sillycon serial | llama.cpp (pp512) | Ollama (~500-tok prompt) | Speedup vs llama.cpp | Speedup vs Ollama |
-|---|---|---|---|---|---|---|
-| Inkling-2-Mini | 312.97 | 35.85 | 259.74 | - | 1.20x | - |
-| Qwen3-0.6B | 4183.77 | 202 | 4939.38 | 4693.34 | 0.85x | 0.89x |
-| Llama-3.2-1B | 2282.21 | 138 | 2677.05 | 2575.72 | 0.85x | 0.89x |
-| Granite-3.1-1B-A400M | 4221.77 | 222 | 5209.14 | 4665.06 | 0.81x | 0.90x |
+| Model | Sillycon | llama.cpp (pp512) | Ollama (~500-558 tok prompt) | Speedup vs llama.cpp | Speedup vs Ollama |
+|---|---|---|---|---|---|
+| Inkling-2-Mini | 365.92 | 265.68 | 204.32 | 1.38x | 1.79x |
+| Qwen3-0.6B | 5264.89 | 4944.23 | 4648.31 | 1.06x | 1.13x |
+| Llama-3.2-1B | 2711.97 | 2694.82 | 2576.16 | 1.01x | 1.05x |
+| Granite-3.1-1B-A400M | 5343.62 | 5203.06 | 4676.69 | 1.03x | 1.14x |
 
-Ollama Inkling-2-Mini: not run (insufficient disk for model import). Sillycon context 1024, llama.cpp/Ollama context 4096.
-
-## Batched prefill correctness (step-0 logits vs serial prefill)
+## Batched prefill correctness (logits vs serial prefill, 600-token prompt, 8 steps)
 
 | Model | Max KL | Top-1 match |
 |---|---|---|
-| Inkling-2-Mini | 2.712e-03 | 8/8 |
-| Llama-3.2-1B | 7e-07 | 1/1 |
+| Inkling-2-Mini | 1.099e-03 | 8/8 |
+| Qwen3-0.6B | 1.967e-06 | 8/8 |
+| Llama-3.2-1B | 8.894e-07 | 8/8 |
+| Granite-3.1-1B-A400M | 4.172e-05 | 8/8 |
 
 ## Correctness vs llama.cpp reference logits (f16 KV, 31-32 greedy steps)
 
