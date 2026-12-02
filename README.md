@@ -51,6 +51,25 @@ Apple M4 Pro, 24 GB. Prefill: 512-token prompt. Decode: 128 tokens, greedy. tok/
 | Llama-3.2-1B (Q8_0) | 2711.97 | 2694.82 | 2576.16 | 163.84 | 156.74 | 154.31 |
 | Granite-3.1-1B-A400M (MoE, Q8_0) | 5343.62 | 5203.06 | 4676.69 | 292.81 | 216.70 | 213.14 |
 
+<p>
+<img src="benchmark/charts/prefill_random.svg" width="49%" alt="Prefill throughput, 512 random tokens">
+<img src="benchmark/charts/decode_random.svg" width="49%" alt="Decode throughput after random prompt">
+</p>
+
+Real prompt: a story-continuation request in each model's chat template (494-576 tokens), 128 generated tokens. Full data: [benchmark/results_story.md](benchmark/results_story.md).
+
+| Model | Prefill Sillycon | Prefill llama.cpp | Prefill Ollama | Decode Sillycon | Decode llama.cpp | Decode Ollama |
+|---|---|---|---|---|---|---|
+| Inkling-2-Mini (MoE 128x1.8B, Q4_K_M) | 291.69 | 223.69 | 175.25 | 33.84 | 21.51 | 27.05 |
+| Qwen3-0.6B (Q8_0) | 5204.36 | 4416.97 | 4757.09 | 246.83 | 212.03 | 209.00 |
+| Llama-3.2-1B (Q8_0) | 2697.08 | 2511.33 | 2386.66 | 165.60 | 159.32 | 155.95 |
+| Granite-3.1-1B-A400M (MoE, Q8_0) | 4809.27 | 4555.81 | 4727.08 | 291.22 | 214.87 | 211.96 |
+
+<p>
+<img src="benchmark/charts/prefill_story.svg" width="49%" alt="Prefill throughput, real story prompt">
+<img src="benchmark/charts/decode_story.svg" width="49%" alt="Decode throughput after story prompt">
+</p>
+
 Reproduce with `bench/run.sh`; compare logits with `bench/compare_logits.py`.
 
 ## Layout
