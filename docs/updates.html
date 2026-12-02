@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Updates - Sillycon</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<p><a href="index.html">home</a></p>
+<h1>Updates</h1>
+
+<h2>v0.1.0 (2026-12-01)</h2>
+<ul>
+<li>Direct zero-copy GGUF inference runner (<code>sillycon run</code>) using mmap into Metal buffers pinned in a residency set.</li>
+<li>Decoder support for llama, mistral, granite, granitemoe, olmoe, phi3, qwen2, qwen2moe, qwen3, qwen3moe, and inkling2_loop.</li>
+<li>Architecture-agnostic Metal kernels: batched GEMV, fused SwiGLU, prefill GEMM, grouped MoE GEMM, split-K and flash attention.</li>
+<li>KV cache compression: f16, TurboQuant 4-bit, and fp8 paged KV cache with prefix caching.</li>
+<li>Engine runner with continuous batching, speculative decoding, and a local OpenAI-compatible server.</li>
+</ul>
+<p>Full history: <a href="https://github.com/ericx057/Sillycon/blob/main/CHANGELOG.md">CHANGELOG.md</a></p>
+</body>
+</html>

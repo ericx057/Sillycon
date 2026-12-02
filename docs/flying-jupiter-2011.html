@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Sillycon</title>
+<link rel="stylesheet" href="style.css">
+<style>canvas { border: 1px solid #000; display: block; max-width: 100%; }</style>
+</head>
+<body>
+<p><a href="index.html">home</a></p>
+<h1>You found it.</h1>
+<p>Arrow keys or A/D to move, Space or Up to jump. Reach the flag. R to restart.</p>
+<canvas id="game" width="640" height="360"></canvas>
+<p id="status"></p>
+<script>
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const statusLine = document.getElementById("status");
+
+const GRAVITY = 0.6;
+const MOVE_SPEED = 3.5;
+const JUMP_SPEED = 11;
+const PLAYER_SIZE = 20;
+
+const platforms = [
+    { x: 0, y: 340, w: 640, h: 20 },
+    { x: 90, y: 280, w: 100, h: 12 },
+    { x: 230, y: 230, w: 90, h: 12 },
+    { x: 370, y: 180, w: 90, h: 12 },
+    { x: 500, y: 130, w: 110, h: 12 },
+    { x: 400, y: 90, w: 70, h: 12 },
+    { x: 260, y: 60, w: 80, h: 12 }
+];
+const goal = { x: 290, y: 30, w: 14, h: 30 };
+
+const keys = new Set();
+let player;
+let won;
+let startTime;
+
+function reset() {
+    player = { x: 20, y: 300, vx: 0, vy: 0, grounded: false };
+    won = false;
+    startTime = performance.now();
+    statusLine.textContent = "";
+}
+
+function overlaps(a, b) {
+    return a.x < b.x + b.w && a.x + PLAYER_SIZE > b.x && a.y < b.y + b.h && a.y + PLAYER_SIZE > b.y;
+}
+
+function step() {
+    const left = keys.has("ArrowLeft") || keys.has("a");
+    const right = keys.has("ArrowRight") || keys.has("d");
+    const jump = keys.has(" ") || keys.has("ArrowUp") || keys.has("w");
+
+    player.vx = (right - left) * MOVE_SPEED;
+    if (jump && player.grounded) player.vy = -JUMP_SPEED;
+    player.vy += GRAVITY;
+
+    player.x = Math.min(Math.max(player.x + player.vx, 0), canvas.width - PLAYER_SIZE);
+    player.y += player.vy;
+    player.grounded = false;
+
+    for (const p of platforms) {
+        if (!overlaps(player, p)) continue;
+        if (player.vy > 0 && player.y + PLAYER_SIZE - player.vy <= p.y) {
+            player.y = p.y - PLAYER_SIZE;
+            player.vy = 0;
+            player.grounded = true;
+        } else if (player.vy < 0 && player.y - player.vy >= p.y + p.h) {
+            player.y = p.y + p.h;
+            player.vy = 0;
+        }
+    }
+
+    if (player.y > canvas.height) reset();
+    if (overlaps(player, goal)) {
+        won = true;
+        const seconds = ((performance.now() - startTime) / 1000).toFixed(2);
+        statusLine.textContent = "You win! Time: " + seconds + "s. Press R to play again.";
+    }
+}
+
+function draw() {
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#000";
+    for (const p of platforms) ctx.fillRect(p.x, p.y, p.w, p.h);
+    ctx.fillRect(goal.x, goal.y, 2, goal.h);
+    ctx.fillRect(goal.x + 2, goal.y, goal.w - 2, 10);
+    ctx.fillRect(player.x, player.y, PLAYER_SIZE, PLAYER_SIZE);
+}
+
+function loop() {
+    if (!won) step();
+    draw();
+    requestAnimationFrame(loop);
+}
+
+const GAME_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", " "]);
+window.addEventListener("keydown", e => {
+    if (GAME_KEYS.has(e.key)) e.preventDefault();
+    if (e.key === "r") reset();
+    keys.add(e.key);
+});
+window.addEventListener("keyup", e => keys.delete(e.key));
+
+reset();
+loop();
+</script>
+</body>
+</html>
