@@ -401,7 +401,8 @@ int main(int argc, char** argv) {
         ocfg.host = host;
         ocfg.port = port;
         ocfg.model_id = !model_name.empty() ? model_name : derive_model_id_from_path(model_dir);
-        ocfg.context_limit = serve_ctx > 0 ? serve_ctx : 8192;
+        const uint32_t default_ctx = run_opts.kv_tq4 ? 65536u : 32768u;
+        ocfg.context_limit = serve_ctx > 0 ? serve_ctx : default_ctx;
         if (!model_dir.empty()) {
             if (auto vp = validate_model_path(model_dir); !vp) {
                 std::cerr << "Error: " << vp.error().message << "\n";
@@ -409,7 +410,7 @@ int main(int argc, char** argv) {
             }
             if (auto dinfo = DirectGgufBackend::inspect(model_dir)) {
                 if (serve_ctx == 0 && dinfo.value().context_length > 0) {
-                    ocfg.context_limit = std::min<uint32_t>(dinfo.value().context_length, 8192);
+                    ocfg.context_limit = std::min<uint32_t>(dinfo.value().context_length, default_ctx);
                 }
             } else {
                 auto mcfg = GgufLoader::is_gguf_path(model_dir)
@@ -420,11 +421,11 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 if (serve_ctx == 0 && mcfg.value().max_position_embeddings > 0) {
-                    ocfg.context_limit = std::min<uint32_t>(mcfg.value().max_position_embeddings, 8192);
+                    ocfg.context_limit = std::min<uint32_t>(mcfg.value().max_position_embeddings, 8192u);
                 }
             }
         }
-        ocfg.output_limit = std::min<uint32_t>(ocfg.context_limit / 2, 4096);
+        ocfg.output_limit = std::min<uint32_t>(ocfg.context_limit / 4, 8192u);
         if (ocfg.output_limit == 0) ocfg.output_limit = 1024;
 
         std::string target_path = out_path;
@@ -455,9 +456,12 @@ int main(int argc, char** argv) {
         std::unique_ptr<ChatBackend> backend;
         uint32_t effective_ctx = 8192;
 
-        if (draft_dir.empty() && DirectGgufBackend::inspect(model_dir).ok()) {
+        auto dinfo = draft_dir.empty() ? DirectGgufBackend::inspect(model_dir) : Result<DirectGgufInfo>(err("draft"));
+        if (dinfo.ok()) {
+            const uint32_t default_ctx = run_opts.kv_tq4 ? 65536u : 32768u;
+            const uint32_t model_ctx = dinfo.value().context_length > 0 ? dinfo.value().context_length : default_ctx;
             Inkling2Options iopts;
-            iopts.max_ctx = serve_ctx > 0 ? serve_ctx : 8192;
+            iopts.max_ctx = serve_ctx > 0 ? serve_ctx : std::min<uint32_t>(model_ctx, default_ctx);
             iopts.kv_cache = run_opts.kv_tq4 ? KvCacheType::TQ4 : KvCacheType::F16;
             iopts.fit_policy = run_opts.best_fit ? FitPolicy::BestFit : FitPolicy::FirstFit;
             std::cout << "Loading direct Metal GGUF model (ctx=" << iopts.max_ctx
@@ -510,7 +514,7 @@ int main(int argc, char** argv) {
             ocfg.port = port;
             ocfg.model_id = resolved_model_name;
             ocfg.context_limit = effective_ctx;
-            ocfg.output_limit = std::min<uint32_t>(ocfg.context_limit / 2, 4096);
+            ocfg.output_limit = std::min<uint32_t>(ocfg.context_limit / 4, 8192u);
             if (ocfg.output_limit == 0) ocfg.output_limit = 1024;
 
             auto wr = write_opencode_config_file(target_oc_path, ocfg);
