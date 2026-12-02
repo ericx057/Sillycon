@@ -116,7 +116,7 @@ Reproduce with `bench/run.sh`; compare logits with `bench/compare_logits.py` (re
 - **Continuous batching**: Chunked prefill and varlen batching scheduler.
 - **Speculative decoding**: Adaptive n-gram drafting or optional draft model (`--draft-model`).
 - **Residual tool routing**: Calibrated linear probe on intermediate hidden states (`calibrate-tools`) for early-exit tool dispatch.
-- **Local HTTP server**: OpenAI-compatible API (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`), bound to `127.0.0.1` by default.
+- **Local HTTP server**: OpenAI-compatible API (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`) with SSE token streaming, tool calling, chunked transfer decoding, and automatic OpenCode configuration (`--opencode`), bound to `127.0.0.1` by default.
 
 ---
 
@@ -145,10 +145,10 @@ Reproduce with `bench/run.sh`; compare logits with `bench/compare_logits.py` (re
 ./build/sillycon generate --model /path/to/model --prompt "Hello" --max-tokens 128
 
 # Start local OpenAI-compatible HTTP server
-./build/sillycon serve --model /path/to/mlx-model --host 127.0.0.1 --port 8080
+./build/sillycon serve --model /path/to/model --host 127.0.0.1 --port 8080
 
-# Run a synthetic or model benchmark
-./build/sillycon bench --quant fp4 --layers 8 --hidden 1024 --prompt-len 64 --gen-len 64
+# Run a model benchmark
+./build/sillycon bench --model /path/to/model --prompt-len 64 --gen-len 64
 
 # Calibrate a residual-stream tool probe
 ./build/sillycon calibrate-tools --model /path/to/model --tools tools.json --out probe.safetensors
@@ -156,6 +156,83 @@ Reproduce with `bench/run.sh`; compare logits with `bench/compare_logits.py` (re
 # Print version
 ./build/sillycon --version
 ```
+
+### Plugging Directly into OpenCode
+
+`sillycon serve` implements an OpenAI-compatible API with SSE streaming, multi-part messages, tool calling, chunked HTTP requests, and automatic model chat-template detection (`ChatML` / `Llama-3`).
+
+Start the server with `--opencode` (writes/merges `./opencode.json`) or `--opencode-global` (writes/merges `~/.config/opencode/opencode.json` while preserving existing providers):
+
+```bash
+# Start Sillycon and configure OpenCode automatically
+./build/sillycon serve --model /path/to/model.gguf --opencode
+
+# Or configure OpenCode globally and increase context window
+./build/sillycon serve --model /path/to/model.gguf --ctx 16384 --kv-fp8 --opencode-global
+```
+
+Then run OpenCode in another terminal:
+
+```bash
+opencode
+```
+
+You can also generate or merge `opencode.json` without starting the server:
+
+```bash
+# Print config to stdout
+./build/sillycon opencode-config --model /path/to/model.gguf --port 8080
+
+# Write/merge directly into ~/.config/opencode/opencode.json
+./build/sillycon opencode-config --model /path/to/model.gguf --global
+```
+
+<details>
+<summary>Manual opencode.json and other OpenAI-compatible clients</summary>
+
+By default `sillycon serve` derives the model ID from the model filename or directory name (override with `--model-name`). Add the provider to `~/.config/opencode/opencode.json` or `./opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "sillycon/my-model",
+  "provider": {
+    "sillycon": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Sillycon (Local)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "sillycon"
+      },
+      "models": {
+        "my-model": {
+          "name": "my-model",
+          "tool_call": true,
+          "limit": {
+            "context": 8192,
+            "output": 4096
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+Other OpenAI-compatible clients (Aider, Continue, Cline, or the OpenAI SDKs) can connect using base URL `http://127.0.0.1:8080/v1`, the served model ID from `GET /v1/models`, and any placeholder API key. Verify streaming directly with `curl`:
+
+```bash
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "my-model",
+    "messages": [{"role": "user", "content": "Hello!"}],
+    "max_tokens": 128,
+    "stream": true
+  }'
+```
+
+</details>
 
 ---
 

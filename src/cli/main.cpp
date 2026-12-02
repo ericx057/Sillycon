@@ -1,9 +1,26 @@
+// Sillycon - Metal-native LLM inference engine for Apple Silicon.
+// Copyright (C) 2026 Eric Xu
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 #include "sillycon/json.h"
 #include "sillycon/metal/device.h"
 #include "sillycon/model/gguf_loader.h"
 #include "sillycon/model/mlx_loader.h"
 #include "sillycon/runtime/engine.h"
 #include "sillycon/server/http_server.h"
+#include "sillycon/server/opencode_config.h"
 #include "run_cmd.h"
 
 #include <chrono>
@@ -30,7 +47,8 @@ void print_usage() {
         << "  info [--model <dir>]\n"
         << "  generate --model <dir> --prompt <text> [--draft-model <dir>] [--max-tokens N] [--kv-fp8] [--no-spec]\n"
         << "  bench [--model <dir>] [--quant fp4|fp8|fp16|q4] [--layers N] [--hidden N] [--prompt-len N] [--gen-len N] [--batch N] [--kv-fp8]\n"
-        << "  serve --model <dir> [--host 127.0.0.1] [--port 8080] [--kv-fp8]\n"
+        << "  serve --model <dir|file.gguf> [--model-name <id>] [--host 127.0.0.1] [--port 8080] [--ctx N] [--kv-fp8] [--opencode|--opencode-global|--opencode-config <path>]\n"
+        << "  opencode-config [--model <dir|file.gguf>] [--model-name <id>] [--host 127.0.0.1] [--port 8080] [--ctx N] [--out <path>|--global]\n"
         << "  run --model <file.gguf> --tokens \"<ids>\" [--gen N] [--ctx N] [--best-fit] [--kv f16|tq4] [--serial-prefill] [--prefill-reps <n>] [--logits-out <file>]\n"
         << "  calibrate-tools --model <dir> --tools <tools.json> --out <probe.safetensors>\n"
         << "  --version\n";
@@ -234,15 +252,17 @@ int main(int argc, char** argv) {
         return 0;
     }
     std::string model_dir, draft_dir, prompt, host = "127.0.0.1", tools_path, out_path, quant_str = "fp4";
+    std::string model_name, opencode_config_path;
     uint16_t port = 8080;
-    uint32_t max_tokens = 64, layers = 8, hidden = 1024, prompt_len = 64, batch_size = 1;
-    bool kv_fp8 = false, enable_spec = true;
+    uint32_t max_tokens = 64, layers = 8, hidden = 1024, prompt_len = 64, batch_size = 1, serve_ctx = 0;
+    bool kv_fp8 = false, enable_spec = true, write_opencode = false, write_opencode_global = false;
     RunOptions run_opts;
 
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
         auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
         if (arg == "--model") model_dir = next();
+        else if (arg == "--model-name") model_name = next();
         else if (arg == "--draft-model") draft_dir = next();
         else if (arg == "--prompt") prompt = next();
         else if (arg == "--host") host = next();
@@ -257,9 +277,16 @@ int main(int argc, char** argv) {
         else if (arg == "--out") out_path = next();
         else if (arg == "--kv-fp8") kv_fp8 = true;
         else if (arg == "--no-spec") enable_spec = false;
+        else if (arg == "--opencode") write_opencode = true;
+        else if (arg == "--opencode-global" || arg == "--global") write_opencode_global = true;
+        else if (arg == "--opencode-config") opencode_config_path = next();
         else if (arg == "--tokens") run_opts.tokens = next();
         else if (arg == "--gen") run_opts.gen = static_cast<uint32_t>(std::atoi(next().c_str()));
-        else if (arg == "--ctx") run_opts.ctx = static_cast<uint32_t>(std::atoi(next().c_str()));
+        else if (arg == "--ctx") {
+            uint32_t c = static_cast<uint32_t>(std::atoi(next().c_str()));
+            run_opts.ctx = c;
+            serve_ctx = c;
+        }
         else if (arg == "--logits-out") run_opts.logits_out = next();
         else if (arg == "--best-fit") run_opts.best_fit = true;
         else if (arg == "--serial-prefill") run_opts.serial_prefill = true;
@@ -311,21 +338,97 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (cmd == "opencode-config") {
+        OpenCodeConfigOptions ocfg;
+        ocfg.host = host;
+        ocfg.port = port;
+        ocfg.model_id = !model_name.empty() ? model_name : derive_model_id_from_path(model_dir);
+        ocfg.context_limit = serve_ctx > 0 ? serve_ctx : 8192;
+        if (!model_dir.empty()) {
+            auto mcfg = GgufLoader::is_gguf_path(model_dir)
+                ? GgufLoader::load_config(model_dir)
+                : MlxModelLoader::load_config(model_dir);
+            if (!mcfg) {
+                std::cerr << "Model error: " << mcfg.error().message << "\n";
+                return 1;
+            }
+            if (serve_ctx == 0 && mcfg.value().max_position_embeddings > 0) {
+                ocfg.context_limit = std::min<uint32_t>(mcfg.value().max_position_embeddings, 8192);
+            }
+        }
+        ocfg.output_limit = std::min<uint32_t>(ocfg.context_limit / 2, 4096);
+        if (ocfg.output_limit == 0) ocfg.output_limit = 1024;
+
+        std::string target_path = out_path;
+        if (target_path.empty() && write_opencode_global) {
+            target_path = default_global_opencode_config_path();
+        }
+        if (target_path.empty()) {
+            std::cout << build_opencode_config(ocfg).dump_pretty(2) << "\n";
+            return 0;
+        }
+        auto wr = write_opencode_config_file(target_path, ocfg);
+        if (!wr) {
+            std::cerr << "Error: " << wr.error().message << "\n";
+            return 1;
+        }
+        std::cout << "Wrote OpenCode config to " << target_path
+                  << " (model: sillycon/" << ocfg.model_id << ")\n";
+        return 0;
+    }
+
     if (cmd == "serve") {
         EngineConfig ecfg;
         ecfg.model_dir = model_dir;
         ecfg.draft_model_dir = draft_dir;
         ecfg.kv_dtype = kv_fp8 ? DType::FP8_E4M3 : DType::FP16;
+        if (serve_ctx > 0) {
+            ecfg.kv_max_pages = std::max<uint32_t>(
+                16u, (serve_ctx + ecfg.kv_page_size - 1u) / ecfg.kv_page_size);
+        }
         auto eng = InferenceEngine::create(ecfg);
         if (!eng) {
             std::cerr << "Error: " << eng.error().message << "\n";
             return 1;
         }
+        const std::string resolved_model_name =
+            !model_name.empty() ? model_name : derive_model_id_from_path(model_dir);
         HttpServerConfig hcfg;
         hcfg.host = host;
         hcfg.port = port;
+        hcfg.model_name = resolved_model_name;
+
+        std::string target_oc_path = opencode_config_path;
+        if (target_oc_path.empty() && write_opencode_global) {
+            target_oc_path = default_global_opencode_config_path();
+        } else if (target_oc_path.empty() && write_opencode) {
+            target_oc_path = "opencode.json";
+        }
+
+        if (!target_oc_path.empty()) {
+            uint32_t kv_ctx = ecfg.kv_max_pages * ecfg.kv_page_size;
+            uint32_t model_ctx = eng.value()->model_config().max_position_embeddings;
+            OpenCodeConfigOptions ocfg;
+            ocfg.host = host;
+            ocfg.port = port;
+            ocfg.model_id = resolved_model_name;
+            ocfg.context_limit = model_ctx > 0 ? std::min(kv_ctx, model_ctx) : kv_ctx;
+            ocfg.output_limit = std::min<uint32_t>(ocfg.context_limit / 2, 4096);
+            if (ocfg.output_limit == 0) ocfg.output_limit = 1024;
+
+            auto wr = write_opencode_config_file(target_oc_path, ocfg);
+            if (!wr) {
+                std::cerr << "Error writing OpenCode config: " << wr.error().message << "\n";
+                return 1;
+            }
+            std::cout << "Configured OpenCode at " << target_oc_path
+                      << " (model: sillycon/" << resolved_model_name << ")\n"
+                      << "Launch OpenCode with: opencode --model sillycon/" << resolved_model_name << "\n";
+        }
+
         LocalHttpServer server(*eng.value(), hcfg);
-        std::cout << "Sillycon listening on http://" << host << ":" << port << "\n";
+        std::cout << "Sillycon listening on http://" << host << ":" << port
+                  << " (model: " << resolved_model_name << ")\n";
         auto r = server.start();
         if (!r) {
             std::cerr << "Server error: " << r.error().message << "\n";

@@ -1,3 +1,19 @@
+// Sillycon - Metal-native LLM inference engine for Apple Silicon.
+// Copyright (C) 2026 Eric Xu
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 #include "sillycon/json.h"
 
 #include <charconv>
@@ -328,11 +344,60 @@ void dump_impl(const JsonValue& val, std::string& out) {
     }
 }
 
+void append_indent(std::string& out, int spaces) {
+    out.append(static_cast<size_t>(spaces), ' ');
+}
+
+void dump_pretty_impl(const JsonValue& val, std::string& out, int indent, int depth) {
+    if (val.is_array()) {
+        const auto& arr = val.as_array();
+        if (arr.empty()) {
+            out += "[]";
+            return;
+        }
+        out += "[\n";
+        for (size_t i = 0; i < arr.size(); ++i) {
+            append_indent(out, (depth + 1) * indent);
+            dump_pretty_impl(arr[i], out, indent, depth + 1);
+            if (i + 1 < arr.size()) out.push_back(',');
+            out.push_back('\n');
+        }
+        append_indent(out, depth * indent);
+        out.push_back(']');
+    } else if (val.is_object()) {
+        const auto& obj = val.as_object();
+        if (obj.empty()) {
+            out += "{}";
+            return;
+        }
+        out += "{\n";
+        size_t i = 0;
+        for (const auto& [k, v] : obj) {
+            append_indent(out, (depth + 1) * indent);
+            escape_json_string(k, out);
+            out += ": ";
+            dump_pretty_impl(v, out, indent, depth + 1);
+            if (++i < obj.size()) out.push_back(',');
+            out.push_back('\n');
+        }
+        append_indent(out, depth * indent);
+        out.push_back('}');
+    } else {
+        dump_impl(val, out);
+    }
+}
+
 }  // namespace
 
 std::string JsonValue::dump() const {
     std::string out;
     dump_impl(*this, out);
+    return out;
+}
+
+std::string JsonValue::dump_pretty(int indent) const {
+    std::string out;
+    dump_pretty_impl(*this, out, indent < 0 ? 0 : indent, 0);
     return out;
 }
 
