@@ -74,6 +74,77 @@ size_t common_prefix_len(const std::vector<uint32_t>& a, const std::vector<uint3
     return i;
 }
 
+uint32_t sample_from_raw_logits(
+    const float* raw,
+    uint32_t n_vocab,
+    float softcap,
+    const SamplingParams& params,
+    std::mt19937_64& rng) {
+    if (!raw || n_vocab == 0) return 0;
+    const uint32_t k = (params.top_k > 0 && params.top_k < n_vocab)
+        ? params.top_k
+        : std::min<uint32_t>(n_vocab, 64u);
+
+    struct Cand {
+        float val;
+        uint32_t id;
+    };
+    auto min_cmp = [](const Cand& a, const Cand& b) { return a.val > b.val; };
+    thread_local std::vector<Cand> heap;
+    heap.clear();
+    heap.reserve(k);
+    for (uint32_t i = 0; i < k; ++i) heap.push_back({raw[i], i});
+    std::make_heap(heap.begin(), heap.end(), min_cmp);
+
+    float threshold = heap.front().val;
+    for (uint32_t i = k; i < n_vocab; ++i) {
+        const float v = raw[i];
+        if (v > threshold) [[unlikely]] {
+            std::pop_heap(heap.begin(), heap.end(), min_cmp);
+            heap.back() = {v, i};
+            std::push_heap(heap.begin(), heap.end(), min_cmp);
+            threshold = heap.front().val;
+        }
+    }
+    std::sort(heap.begin(), heap.end(), [](const Cand& a, const Cand& b) { return a.val > b.val; });
+
+    if (softcap > 0.0f) {
+        for (auto& c : heap) c.val = softcap * std::tanh(c.val / softcap);
+    }
+
+    const float max_v = heap[0].val;
+    const float inv_t = 1.0f / params.temperature;
+    thread_local std::vector<float> weights;
+    weights.resize(k);
+    double total = 0.0;
+    for (uint32_t i = 0; i < k; ++i) {
+        const float e = std::exp((heap[i].val - max_v) * inv_t);
+        weights[i] = e;
+        total += e;
+    }
+    if (total <= 0.0) return heap[0].id;
+
+    const float inv_total = static_cast<float>(1.0 / total);
+    float cum = 0.0f;
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < k; ++i) {
+        weights[i] *= inv_total;
+        cum += weights[i];
+        keep = i + 1;
+        if (cum >= params.top_p) break;
+    }
+    double norm = 0.0;
+    for (uint32_t i = 0; i < keep; ++i) norm += weights[i];
+    std::uniform_real_distribution<double> dist(0.0, norm);
+    const double r = dist(rng);
+    double acc = 0.0;
+    for (uint32_t i = 0; i < keep; ++i) {
+        acc += weights[i];
+        if (r <= acc) return heap[i].id;
+    }
+    return heap[keep - 1].id;
+}
+
 template <class Runner>
 Result<GenerationResult> run_generation(
     Runner& runner,
@@ -139,9 +210,20 @@ Result<GenerationResult> run_generation(
     if (reuse > 0) result.telemetry.prefix_cache_hits = 1;
 
     const bool sample_logits = params.temperature > 1e-5f;
+    const bool zero_copy_sample = sample_logits && std::is_same_v<Runner, Inkling2Runner>;
     std::vector<float> logits;
-    std::vector<float>* lp = sample_logits ? &logits : nullptr;
+    std::vector<float>* lp = (sample_logits && !zero_copy_sample) ? &logits : nullptr;
     std::mt19937_64 rng(params.seed);
+
+    auto pick_token = [&](uint32_t argmax_tok) -> uint32_t {
+        if (!sample_logits) return argmax_tok;
+        if constexpr (std::is_same_v<Runner, Inkling2Runner>) {
+            return sample_from_raw_logits(
+                runner.raw_logits(), runner.config().n_vocab, runner.config().logit_softcap, params, rng);
+        } else {
+            return SpeculativeDecoder::sample_from_logits(logits, params, rng);
+        }
+    };
 
     std::vector<uint32_t> delta_tokens(prompt_tokens.begin() + static_cast<std::ptrdiff_t>(reuse), prompt_tokens.end());
 
@@ -164,9 +246,7 @@ Result<GenerationResult> run_generation(
         }
     }
 
-    uint32_t next_tok = sample_logits
-        ? SpeculativeDecoder::sample_from_logits(logits, params, rng)
-        : pre_res.value();
+    uint32_t next_tok = pick_token(pre_res.value());
 
     uint32_t pos = static_cast<uint32_t>(prompt_tokens.size());
     uint32_t max_gen = std::min<uint32_t>(
@@ -198,9 +278,7 @@ Result<GenerationResult> run_generation(
         }
         cached_tokens.push_back(next_tok);
         result.telemetry.gpu_ms += runner.last_timing().gpu_ms;
-        next_tok = sample_logits
-            ? SpeculativeDecoder::sample_from_logits(logits, params, rng)
-            : step_res.value();
+        next_tok = pick_token(step_res.value());
     }
     auto t_dec1 = std::chrono::steady_clock::now();
     result.telemetry.decode_ms =

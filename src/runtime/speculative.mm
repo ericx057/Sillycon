@@ -222,6 +222,63 @@ uint32_t SpeculativeDecoder::sample_from_logits(const std::vector<float>& logits
         return tok;
     }
 
+    if (!out_prob && params.top_k > 0 && params.top_k < logits.size()) {
+        const uint32_t k = params.top_k;
+        struct Cand {
+            float val;
+            uint32_t id;
+        };
+        auto min_cmp = [](const Cand& a, const Cand& b) { return a.val > b.val; };
+        thread_local std::vector<Cand> heap;
+        heap.clear();
+        heap.reserve(k);
+        for (uint32_t i = 0; i < k; ++i) heap.push_back({logits[i], i});
+        std::make_heap(heap.begin(), heap.end(), min_cmp);
+        const float* lp = logits.data();
+        const uint32_t n = static_cast<uint32_t>(logits.size());
+        float threshold = heap.front().val;
+        for (uint32_t i = k; i < n; ++i) {
+            if (lp[i] > threshold) [[unlikely]] {
+                std::pop_heap(heap.begin(), heap.end(), min_cmp);
+                heap.back() = {lp[i], i};
+                std::push_heap(heap.begin(), heap.end(), min_cmp);
+                threshold = heap.front().val;
+            }
+        }
+        std::sort(heap.begin(), heap.end(), [](const Cand& a, const Cand& b) { return a.val > b.val; });
+
+        const float max_v = heap[0].val;
+        const float inv_t = 1.0f / params.temperature;
+        thread_local std::vector<float> weights;
+        weights.resize(k);
+        double total = 0.0;
+        for (uint32_t i = 0; i < k; ++i) {
+            float e = std::exp((heap[i].val - max_v) * inv_t);
+            weights[i] = e;
+            total += e;
+        }
+        if (total <= 0.0) return heap[0].id;
+        float inv_total = static_cast<float>(1.0 / total);
+        float cum = 0.0f;
+        uint32_t keep = 0;
+        for (uint32_t i = 0; i < k; ++i) {
+            weights[i] *= inv_total;
+            cum += weights[i];
+            keep = i + 1;
+            if (cum >= params.top_p) break;
+        }
+        double norm = 0.0;
+        for (uint32_t i = 0; i < keep; ++i) norm += weights[i];
+        std::uniform_real_distribution<double> dist(0.0, norm);
+        double r = dist(rng);
+        double acc = 0.0;
+        for (uint32_t i = 0; i < keep; ++i) {
+            acc += weights[i];
+            if (r <= acc) return heap[i].id;
+        }
+        return heap[keep - 1].id;
+    }
+
     thread_local std::vector<float> probs;
     thread_local std::vector<uint32_t> idx;
     softmax_temperature_into(logits, params.temperature, probs);

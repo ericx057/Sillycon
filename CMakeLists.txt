@@ -95,6 +95,8 @@ set(SILLYCON_SOURCES
     src/server/http_server.cpp
     src/server/openai_protocol.cpp
     src/server/opencode_config.cpp
+    src/server/skill_lut.cpp
+    src/server/skill_mcp_server.cpp
 )
 
 add_library(sillycon_core STATIC ${SILLYCON_SOURCES})
@@ -130,6 +132,8 @@ add_sillycon_test(test_residual_tools tests/test_residual_tools.mm)
 add_sillycon_test(test_engine_e2e tests/test_engine_e2e.mm)
 add_sillycon_test(test_http_server tests/test_http_server.cpp)
 add_sillycon_test(test_opencode_compat tests/test_opencode_compat.cpp)
+add_sillycon_test(test_skill_lut tests/test_skill_lut.cpp)
+add_sillycon_test(test_skill_mcp tests/test_skill_mcp.cpp)
 add_sillycon_test(test_gguf_and_fused_kernels tests/test_gguf_and_fused_kernels.mm)
 add_sillycon_test(test_ring_buffer tests/test_ring_buffer.cpp)
 add_sillycon_test(test_runtime_kernels tests/test_runtime_kernels.mm)

@@ -572,6 +572,55 @@ TEST_CASE(attn_prefill_fused_and_decode_gqa_match_reference) {
     }
 }
 
+TEST_CASE(attn_decode_gqa_tq4_and_rel_bias_matches_attn_decode) {
+    Gpu g;
+    std::mt19937 rng(99);
+    const uint32_t T = 96, n_head = 12, n_kv = 4, hd = 128, n_rel = 16, rel_extent = 64, n_split = 4;
+    const auto q = random_floats(rng, size_t(n_head) * hd);
+    const auto rel_table = random_floats(rng, size_t(rel_extent) * n_rel);
+    const auto rel_coef = random_floats(rng, size_t(n_head) * n_rel);
+    std::vector<uint8_t> kq(size_t(T) * n_kv * (hd / 2));
+    std::vector<uint8_t> vq(size_t(T) * n_kv * (hd / 2));
+    for (auto& b : kq) b = uint8_t(rng() & 0xFFu);
+    for (auto& b : vq) b = uint8_t(rng() & 0xFFu);
+    std::vector<__fp16> ks(size_t(T) * n_kv), vs(size_t(T) * n_kv);
+    for (size_t i = 0; i < ks.size(); ++i) {
+        ks[i] = __fp16(0.5f + float(rng() % 100) / 100.0f);
+        vs[i] = __fp16(0.5f + float(rng() % 100) / 100.0f);
+    }
+
+    id<MTLBuffer> qb = g.buffer(q), kb = g.buffer(kq), vb = g.buffer(vq);
+    id<MTLBuffer> ksb = g.buffer(ks), vsb = g.buffer(vs);
+    id<MTLBuffer> rtb = g.buffer(rel_table), rcb = g.buffer(rel_coef);
+    id<MTLBuffer> part_ref = g.buffer(std::vector<float>(size_t(n_head) * n_split * (hd + 4)));
+    id<MTLBuffer> part_gqa = g.buffer(std::vector<float>(size_t(n_head) * n_split * (hd + 4)));
+    id<MTLBuffer> out_ref = g.buffer(std::vector<float>(size_t(n_head) * hd));
+    id<MTLBuffer> out_gqa = g.buffer(std::vector<float>(size_t(n_head) * hd));
+
+    const float scale = 1.0f / std::sqrt(float(hd));
+    const uint32_t last_pos = T - 1;
+    kargs::AttnArgs at_ref{qb.gpuAddress, kb.gpuAddress, vb.gpuAddress, part_ref.gpuAddress, rtb.gpuAddress,
+                           rcb.gpuAddress, n_head, n_kv, hd, last_pos, 0, 0, n_split, n_rel, rel_extent, scale,
+                           ksb.gpuAddress, vsb.gpuAddress, kargs::KVQ_TQ4, 0, 1, 0, 0, 0, 0};
+    kargs::AttnArgs at_gqa = at_ref;
+    at_gqa.partial = part_gqa.gpuAddress;
+    kargs::AttnReduceArgs ar_ref{part_ref.gpuAddress, 0, 0, out_ref.gpuAddress, hd, n_split, kargs::KVQ_TQ4, 0};
+    kargs::AttnReduceArgs ar_gqa{part_gqa.gpuAddress, 0, 0, out_gqa.gpuAddress, hd, n_split, kargs::KVQ_TQ4, 0};
+
+    g.run([&](GpuEncoder& e) {
+        e.dispatch(Kernel::AttnDecode, at_ref, {n_head, n_split, 1}, {kargs::kAttnThreads});
+        e.dispatch(Kernel::AttnReduce, ar_ref, {n_head}, {hd});
+        e.dispatch(Kernel::AttnDecodeGqa, at_gqa, {n_kv, n_split, 1}, {kargs::kAttnThreads});
+        e.dispatch(Kernel::AttnReduce, ar_gqa, {n_head}, {hd});
+    });
+
+    const float* ref_ptr = host(out_ref);
+    const float* gqa_ptr = host(out_gqa);
+    for (uint32_t i = 0; i < n_head * hd; ++i) {
+        REQUIRE_NEAR(gqa_ptr[i], ref_ptr[i], 1e-4);
+    }
+}
+
 TEST_CASE(moe_indirect_compact_grouped_gemm_bn32_and_bn64) {
     for (uint32_t bn : {kargs::kGemmBN32, kargs::kGemmBN}) {
         Gpu g;

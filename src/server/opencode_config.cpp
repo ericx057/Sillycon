@@ -73,6 +73,18 @@ JsonValue build_provider_object(const OpenCodeConfigOptions& opts) {
     return JsonValue(std::move(provider_entry));
 }
 
+JsonValue build_skill_mcp_entry() {
+    JsonValue::Array command;
+    command.push_back("sillycon");
+    command.push_back("skills-mcp");
+
+    JsonValue::Object entry;
+    entry["type"] = "local";
+    entry["command"] = JsonValue(std::move(command));
+    entry["enabled"] = true;
+    return JsonValue(std::move(entry));
+}
+
 }  // namespace
 
 std::string derive_model_id_from_path(const std::string& model_path) {
@@ -119,6 +131,32 @@ Result<JsonValue> merge_opencode_config(const JsonValue& existing, const OpenCod
 
     if (opts.set_default_model) {
         root["model"] = provider_id + "/" + model_id;
+    }
+
+    if (opts.enable_skill_lut) {
+        JsonValue::Object mcp;
+        if (auto it = root.find("mcp"); it != root.end()) {
+            if (!it->second.is_object()) {
+                return err("Existing OpenCode config field 'mcp' must be a JSON object");
+            }
+            mcp = it->second.as_object();
+        }
+        mcp["sillycon-skills"] = build_skill_mcp_entry();
+        root["mcp"] = JsonValue(std::move(mcp));
+
+        JsonValue::Object permission;
+        if (auto it = root.find("permission"); it != root.end()) {
+            if (!it->second.is_object()) {
+                return err("Existing OpenCode config field 'permission' must be a JSON object");
+            }
+            permission = it->second.as_object();
+        }
+        if (permission.find("skill") == permission.end()) {
+            JsonValue::Object deny_all;
+            deny_all["*"] = "deny";
+            permission["skill"] = JsonValue(std::move(deny_all));
+        }
+        root["permission"] = JsonValue(std::move(permission));
     }
 
     return JsonValue(std::move(root));

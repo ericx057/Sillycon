@@ -402,7 +402,7 @@ void DecoderRunner::Impl::encode_layer(GpuEncoder& e, uint32_t il, uint32_t pos)
                    {c.n_head + 2 * c.n_head_kv}, {head_threads});
 
     const uint32_t n_split = std::min(kMaxAttnSplits, groups(pos + 1, kPositionsPerSplit));
-    const bool use_gqa = !tq && c.head_dim <= 128 && (c.n_head / c.n_head_kv) <= 4;
+    const bool use_gqa = c.head_dim <= 128 && (c.n_head / c.n_head_kv) <= 4;
     const bool direct_out = !tq && n_split == 1;
     const kargs::AttnArgs at{a.q, k_cache[il], v_cache[il], a.partial, 0, 0, c.n_head, c.n_head_kv, c.head_dim,
                              pos, 0, 0, n_split, 0, 0, c.attn_scale, k_scale[il], v_scale[il], kv_mode, 0, 1, 0,

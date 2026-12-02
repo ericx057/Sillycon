@@ -390,6 +390,9 @@ void LocalHttpServer::handle_chat_completions_streaming(
     enum class InkSection { Header, Text, Thinking, Tool };
     InkSection ink_section = InkSection::Header;
     std::string ink_tool_buf;
+    std::string ink_tool_tail;
+    bool ink_tool_started = false;
+    size_t ink_tool_idx = 0;
 
     auto emit_text = [&](const std::string& s) {
         if (!client_alive || s.empty()) return;
@@ -419,6 +422,43 @@ void LocalHttpServer::handle_chat_completions_streaming(
             make_sse_chunk(chunk_id, created, cfg_.model_name, std::move(delta), std::nullopt)));
     };
 
+    auto emit_tool_args_delta = [&](size_t idx, const std::string& args_chunk) {
+        if (!client_alive || args_chunk.empty()) return;
+        JsonValue::Object fn;
+        fn["arguments"] = args_chunk;
+        JsonValue::Object entry;
+        entry["index"] = static_cast<int64_t>(idx);
+        entry["function"] = JsonValue(std::move(fn));
+        JsonValue::Array tc_arr;
+        tc_arr.emplace_back(std::move(entry));
+        JsonValue::Object delta;
+        delta["tool_calls"] = JsonValue(std::move(tc_arr));
+        client_alive = on_wire_bytes(format_sse_data(
+            make_sse_chunk(chunk_id, created, cfg_.model_name, std::move(delta), std::nullopt)));
+    };
+
+    auto flush_ink_tool_tail = [&](bool final_flush) {
+        if (!ink_tool_started) return;
+        if (!final_flush) {
+            constexpr size_t kHoldBack = 4;
+            if (ink_tool_tail.size() > kHoldBack) {
+                size_t emit_len = ink_tool_tail.size() - kHoldBack;
+                emit_tool_args_delta(ink_tool_idx, ink_tool_tail.substr(0, emit_len));
+                ink_tool_tail.erase(0, emit_len);
+            }
+            return;
+        }
+        while (!ink_tool_tail.empty() && std::isspace(static_cast<unsigned char>(ink_tool_tail.back()))) {
+            ink_tool_tail.pop_back();
+        }
+        if (!ink_tool_tail.empty() && ink_tool_tail.back() == '}') {
+            ink_tool_tail.pop_back();
+        }
+        emit_tool_args_delta(ink_tool_idx, ink_tool_tail);
+        ink_tool_tail.clear();
+        ink_tool_started = false;
+    };
+
     auto gen = backend_.generate(req.prompt, req.params, [&](const std::string& piece) {
         if (!client_alive || hit_stop || piece.empty()) return;
 
@@ -438,32 +478,88 @@ void LocalHttpServer::handle_chat_completions_streaming(
             if (piece == "<|content_invoke_tool_json|>") {
                 ink_section = InkSection::Tool;
                 ink_tool_buf.clear();
+                ink_tool_tail.clear();
+                ink_tool_started = false;
                 return;
             }
             if (piece == "<|end_message|>") {
-                if (ink_section == InkSection::Tool && !ink_tool_buf.empty()) {
-                    auto parsed = parse_json(trim_ascii(ink_tool_buf));
-                    if (parsed && parsed.value().is_object()) {
-                        const auto* name = parsed.value().find("name");
-                        if (name && name->is_string() && !name->as_string().empty()) {
-                            ParsedToolCall tc;
-                            tc.name = name->as_string();
-                            const auto* args = parsed.value().find("args");
-                            if (!args) args = parsed.value().find("arguments");
-                            if (!args || args->is_null()) tc.arguments_json = "{}";
-                            else if (args->is_string()) tc.arguments_json = args->as_string();
-                            else tc.arguments_json = args->dump();
-                            emit_tool_call(tc);
+                if (ink_section == InkSection::Tool) {
+                    if (ink_tool_started) {
+                        flush_ink_tool_tail(true);
+                    } else if (!ink_tool_buf.empty()) {
+                        auto parsed = parse_json(trim_ascii(ink_tool_buf));
+                        if (parsed && parsed.value().is_object()) {
+                            const auto* name = parsed.value().find("name");
+                            if (name && name->is_string() && !name->as_string().empty()) {
+                                ParsedToolCall tc;
+                                tc.name = name->as_string();
+                                const auto* args = parsed.value().find("args");
+                                if (!args) args = parsed.value().find("arguments");
+                                if (!args || args->is_null()) tc.arguments_json = "{}";
+                                else if (args->is_string()) tc.arguments_json = args->as_string();
+                                else tc.arguments_json = args->dump();
+                                emit_tool_call(tc);
+                            }
                         }
+                        ink_tool_buf.clear();
                     }
-                    ink_tool_buf.clear();
                 }
                 ink_section = InkSection::Header;
                 return;
             }
-            if (ink_section == InkSection::Text) emit_text(piece);
-            else if (ink_section == InkSection::Thinking) emit_reasoning(piece);
-            else if (ink_section == InkSection::Tool) ink_tool_buf += piece;
+            if (ink_section == InkSection::Text) {
+                emit_text(piece);
+            } else if (ink_section == InkSection::Thinking) {
+                emit_reasoning(piece);
+            } else if (ink_section == InkSection::Tool) {
+                if (ink_tool_started) {
+                    ink_tool_tail += piece;
+                    flush_ink_tool_tail(false);
+                } else {
+                    ink_tool_buf += piece;
+                    size_t args_key = ink_tool_buf.find("\"args\"");
+                    if (args_key == std::string::npos) args_key = ink_tool_buf.find("\"arguments\"");
+                    if (args_key != std::string::npos) {
+                        size_t colon = ink_tool_buf.find(':', args_key);
+                        if (colon != std::string::npos && colon + 1 < ink_tool_buf.size()) {
+                            size_t val_start = colon + 1;
+                            while (val_start < ink_tool_buf.size() &&
+                                   std::isspace(static_cast<unsigned char>(ink_tool_buf[val_start]))) {
+                                ++val_start;
+                            }
+                            if (val_start < ink_tool_buf.size() && ink_tool_buf[val_start] == '{') {
+                                std::string header_json = ink_tool_buf.substr(0, args_key);
+                                while (!header_json.empty() &&
+                                       (std::isspace(static_cast<unsigned char>(header_json.back())) ||
+                                        header_json.back() == ',')) {
+                                    header_json.pop_back();
+                                }
+                                header_json.push_back('}');
+                                auto hp = parse_json(header_json);
+                                if (hp && hp.value().is_object()) {
+                                    const auto* name = hp.value().find("name");
+                                    if (name && name->is_string() && !name->as_string().empty()) {
+                                        ink_tool_idx = emitted_tool_calls++;
+                                        ink_tool_started = true;
+                                        JsonValue::Array tc_arr;
+                                        tc_arr.emplace_back(make_tool_call_delta_entry(
+                                            ink_tool_idx,
+                                            "call_" + std::to_string(created) + "_" + std::to_string(ink_tool_idx),
+                                            {name->as_string(), ""}));
+                                        JsonValue::Object delta;
+                                        delta["tool_calls"] = JsonValue(std::move(tc_arr));
+                                        client_alive = on_wire_bytes(format_sse_data(make_sse_chunk(
+                                            chunk_id, created, cfg_.model_name, std::move(delta), std::nullopt)));
+                                        ink_tool_tail = ink_tool_buf.substr(val_start);
+                                        ink_tool_buf.clear();
+                                        flush_ink_tool_tail(false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return;
         }
 
@@ -539,6 +635,9 @@ void LocalHttpServer::handle_chat_completions_streaming(
     }
 
     const auto& g = gen.value();
+    if (ink_tool_started) {
+        flush_ink_tool_tail(true);
+    }
     if (!pending.empty() && !hit_stop) {
         trim_at_stop_sequence(pending, req.stop_sequences);
         if (req.tools_enabled) {

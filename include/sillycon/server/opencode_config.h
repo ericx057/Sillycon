@@ -33,6 +33,7 @@ struct OpenCodeConfigOptions {
     uint32_t context_limit = 8192;
     uint32_t output_limit = 4096;
     bool set_default_model = true;
+    bool enable_skill_lut = true;
 };
 
 std::string derive_model_id_from_path(const std::string& model_path);

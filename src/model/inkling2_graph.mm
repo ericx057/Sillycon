@@ -182,11 +182,14 @@ void Inkling2Runner::Impl::encode_attention(GpuEncoder& e, const Inkling2Slot& s
 
     const uint32_t window = slot.swa ? c.n_swa : 0;
     const uint32_t span = window ? std::min(pos + T, window) : pos + T;
-    const uint32_t n_split = T * c.n_head >= kMinAttnGroups
-                                 ? 1
-                                 : std::min({kMaxAttnSplits, groups(span, kPositionsPerSplit), kPrefillChunk / T});
     void* flash = T > 1 && !tq && c.n_rel <= kargs::kAttnPrefillMaxRel ? lib->attn_prefill_pipeline(c.head_dim)
                                                                       : nullptr;
+    const uint32_t gqa = c.n_head / c.n_head_kv;
+    const bool use_gqa = !flash && gqa > 1 && gqa <= 4 && c.head_dim <= 128;
+    const uint32_t attn_heads = use_gqa ? c.n_head_kv : c.n_head;
+    const uint32_t n_split = T * attn_heads >= kMinAttnGroups
+                                 ? 1
+                                 : std::min({kMaxAttnSplits, groups(span, kPositionsPerSplit), kPrefillChunk / T});
     const uint32_t splits = flash ? 1 : n_split;
     const bool direct_out = flash;
     kargs::AttnArgs at{a.q, slot.k_cache, slot.v_cache, a.partial, L.rel_bias.addr, a.r, c.n_head, c.n_head_kv,
@@ -196,6 +199,8 @@ void Inkling2Runner::Impl::encode_attention(GpuEncoder& e, const Inkling2Slot& s
     if (flash) {
         e.dispatch_pipeline(flash, &at, sizeof(at), {groups(T, kargs::kAttnPrefillBQ), c.n_head},
                             {kargs::kAttnPrefillThreads}, true, KernelLibrary::attn_prefill_tg_bytes(c.head_dim));
+    } else if (use_gqa) {
+        e.dispatch(Kernel::AttnDecodeGqa, at, {c.n_head_kv, n_split, T}, {kargs::kAttnThreads});
     } else {
         e.dispatch(Kernel::AttnDecode, at, {c.n_head, n_split, T}, {kargs::kAttnThreads});
     }
@@ -383,6 +388,9 @@ Inkling2Runner::~Inkling2Runner() = default;
 const Inkling2Config& Inkling2Runner::config() const { return impl_->cfg; }
 const Inkling2StepTiming& Inkling2Runner::last_timing() const { return impl_->timing; }
 PoolStats Inkling2Runner::pool_stats() const { return impl_->allocator->stats(); }
+const float* Inkling2Runner::raw_logits() const {
+    return reinterpret_cast<const float*>(impl_->pool_host(impl_->a.logits));
+}
 
 void Inkling2Runner::reset() {
     std::memset(impl_->kv.contents, 0, impl_->kv.length);

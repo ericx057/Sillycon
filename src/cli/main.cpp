@@ -22,6 +22,8 @@
 #include "sillycon/server/chat_backend.h"
 #include "sillycon/server/http_server.h"
 #include "sillycon/server/opencode_config.h"
+#include "sillycon/server/skill_lut.h"
+#include "sillycon/server/skill_mcp_server.h"
 #include "run_cmd.h"
 
 #include <chrono>
@@ -48,8 +50,9 @@ void print_usage() {
         << "  info [--model <dir>]\n"
         << "  generate --model <dir> --prompt <text> [--draft-model <dir>] [--max-tokens N] [--kv-fp8] [--no-spec]\n"
         << "  bench [--model <dir>] [--quant fp4|fp8|fp16|q4] [--layers N] [--hidden N] [--prompt-len N] [--gen-len N] [--batch N] [--kv-fp8]\n"
-        << "  serve --model <dir|file.gguf> [--model-name <id>] [--host 127.0.0.1] [--port 8080] [--ctx N] [--kv-fp8] [--opencode|--opencode-global|--opencode-config <path>]\n"
-        << "  opencode-config [--model <dir|file.gguf>] [--model-name <id>] [--host 127.0.0.1] [--port 8080] [--ctx N] [--out <path>|--global]\n"
+        << "  serve --model <dir|file.gguf> [--model-name <id>] [--host 127.0.0.1] [--port 8080] [--ctx N] [--kv f16|tq4] [--kv-fp8] [--opencode|--opencode-global|--opencode-config <path>] [--no-skill-lut]\n"
+        << "  opencode-config [--model <dir|file.gguf>] [--model-name <id>] [--host 127.0.0.1] [--port 8080] [--ctx N] [--out <path>|--global] [--no-skill-lut]\n"
+        << "  skills-mcp [--skills-dir <dir>]...\n"
         << "  run --model <file.gguf> --tokens \"<ids>\" [--gen N] [--ctx N] [--best-fit] [--kv f16|tq4] [--serial-prefill] [--prefill-reps <n>] [--logits-out <file>]\n"
         << "  calibrate-tools --model <dir> --tools <tools.json> --out <probe.safetensors>\n"
         << "  --version\n";
@@ -283,9 +286,10 @@ int main(int argc, char** argv) {
     }
     std::string model_dir, draft_dir, prompt, host = "127.0.0.1", tools_path, out_path, quant_str = "fp4";
     std::string model_name, opencode_config_path;
+    std::vector<std::string> skills_dirs;
     uint16_t port = 8080;
     uint32_t max_tokens = 64, layers = 8, hidden = 1024, prompt_len = 64, batch_size = 1, serve_ctx = 0;
-    bool kv_fp8 = false, enable_spec = true, write_opencode = false, write_opencode_global = false;
+    bool kv_fp8 = false, enable_spec = true, write_opencode = false, write_opencode_global = false, enable_skill_lut = true;
     RunOptions run_opts;
 
     for (int i = 2; i < argc; ++i) {
@@ -310,6 +314,8 @@ int main(int argc, char** argv) {
         else if (arg == "--opencode") write_opencode = true;
         else if (arg == "--opencode-global" || arg == "--global") write_opencode_global = true;
         else if (arg == "--opencode-config") opencode_config_path = next();
+        else if (arg == "--no-skill-lut") enable_skill_lut = false;
+        else if (arg == "--skills-dir") skills_dirs.push_back(next());
         else if (arg == "--tokens") run_opts.tokens = next();
         else if (arg == "--gen") run_opts.gen = static_cast<uint32_t>(std::atoi(next().c_str()));
         else if (arg == "--ctx") {
@@ -396,11 +402,22 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (cmd == "skills-mcp") {
+        const auto dirs = skills_dirs.empty() ? SkillLut::default_skill_dirs() : skills_dirs;
+        SkillLut lut = SkillLut::build_from_dirs(dirs);
+        std::cerr << "[sillycon-skills] indexed " << lut.size() << " skills ("
+                  << lut.arena_bytes() << " B contiguous arena, "
+                  << lut.table_slots() << " O(1) hash slots)\n" << std::flush;
+        SkillMcpServer mcp(lut);
+        return mcp.run_stdio(std::cin, std::cout);
+    }
+
     if (cmd == "opencode-config") {
         OpenCodeConfigOptions ocfg;
         ocfg.host = host;
         ocfg.port = port;
         ocfg.model_id = !model_name.empty() ? model_name : derive_model_id_from_path(model_dir);
+        ocfg.enable_skill_lut = enable_skill_lut;
         const uint32_t default_ctx = run_opts.kv_tq4 ? 65536u : 32768u;
         ocfg.context_limit = serve_ctx > 0 ? serve_ctx : default_ctx;
         if (!model_dir.empty()) {
@@ -516,6 +533,7 @@ int main(int argc, char** argv) {
             ocfg.context_limit = effective_ctx;
             ocfg.output_limit = std::min<uint32_t>(ocfg.context_limit / 4, 8192u);
             if (ocfg.output_limit == 0) ocfg.output_limit = 1024;
+            ocfg.enable_skill_lut = enable_skill_lut;
 
             auto wr = write_opencode_config_file(target_oc_path, ocfg);
             if (!wr) {

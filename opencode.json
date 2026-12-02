@@ -1,0 +1,25 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "sillycon/Inkling-2-Mini-UD-Q4_K_M",
+  "provider": {
+    "sillycon": {
+      "models": {
+        "Inkling-2-Mini-UD-Q4_K_M": {
+          "limit": {
+            "context": 65536,
+            "output": 8192
+          },
+          "name": "Inkling-2-Mini-UD-Q4_K_M",
+          "tool_call": true
+        }
+      },
+      "name": "Sillycon (Local)",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "apiKey": "sillycon",
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "timeout": false
+      }
+    }
+  }
+}

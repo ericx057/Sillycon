@@ -98,6 +98,7 @@ public:
     [[nodiscard]] const Inkling2Config& config() const;
     [[nodiscard]] const Inkling2StepTiming& last_timing() const;
     [[nodiscard]] PoolStats pool_stats() const;
+    [[nodiscard]] const float* raw_logits() const;
 
 private:
     Inkling2Runner();
