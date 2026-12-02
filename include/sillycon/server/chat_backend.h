@@ -20,6 +20,7 @@
 #include "sillycon/model/inkling2.h"
 #include "sillycon/model/tokenizer.h"
 #include "sillycon/runtime/engine.h"
+#include "sillycon/runtime/residual_tools.h"
 #include "sillycon/types.h"
 
 #include <cstdint>
@@ -102,6 +103,9 @@ public:
     [[nodiscard]] TelemetrySnapshot telemetry() const override;
     [[nodiscard]] uint32_t context_limit() const override { return max_ctx_; }
     [[nodiscard]] std::string architecture() const override { return arch_; }
+
+    void set_residual_tool_router(std::shared_ptr<ResidualToolRouter> router);
+    [[nodiscard]] std::shared_ptr<ResidualToolRouter> residual_tool_router() const;
 
 private:
     DirectGgufBackend() = default;

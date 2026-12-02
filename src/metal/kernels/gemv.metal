@@ -33,8 +33,10 @@ struct GemvDesc {
     uint bias_stride;
     uint accumulate;
     float out_scale;
-    uint _pad;
+    uint glu_op;
     device const uchar* w_up;
+    float glu_alpha;
+    float glu_beta;
 };
 
 inline void gemv_store(constant GemvDesc& d, uint mat, uint row, float s, float scale) {
@@ -87,7 +89,32 @@ kernel void k_gemv(constant GemvArgs& a [[buffer(0)]],
     const uint n_units = d.cols / unit;
 
     float acc[GEMV_MAX_R] = {0.0f};
-    if (n_rows == R) {
+    if (FC_WTYPE == W_NVFP4) {
+        if (n_rows == R) {
+            for (uint u = li; u < n_units; u += lpr) {
+                half4 xh[8];
+                #pragma unroll
+                for (uint i = 0; i < 8; ++i) xh[i] = half4(x[u * 8 + i]);
+                #pragma unroll
+                for (uint r = 0; r < FC_ROWS; ++r) {
+                    device const uchar* wr = r < R ? w + r * rb : wu + (r - R) * rb;
+                    acc[r] += dot_unit_nvfp4_h(wr, u, xh);
+                }
+            }
+        } else {
+            for (uint u = li; u < n_units; u += lpr) {
+                half4 xh[8];
+                #pragma unroll
+                for (uint i = 0; i < 8; ++i) xh[i] = half4(x[u * 8 + i]);
+                #pragma unroll
+                for (uint r = 0; r < FC_ROWS; ++r) {
+                    const uint rr = r < R ? r : r - R;
+                    device const uchar* wr = r < R ? w + r * rb : wu + rr * rb;
+                    if (rr < n_rows) acc[r] += dot_unit_nvfp4_h(wr, u, xh);
+                }
+            }
+        }
+    } else if (n_rows == R) {
         for (uint u = li; u < n_units; u += lpr) {
             float4 xv[8];
             #pragma unroll
@@ -125,7 +152,8 @@ kernel void k_gemv(constant GemvArgs& a [[buffer(0)]],
         if (glu) {
             for (uint r = 0; r < n_rows; ++r) {
                 const float g = acc[r] * scale;
-                gemv_store(d, mat, row0 + r, g / (1.0f + exp(-g)) * acc[r + R], scale);
+                const float u = acc[r + R] * scale;
+                gemv_store(d, mat, row0 + r, glu_apply(d.glu_op, g, u, d.glu_alpha, d.glu_beta), 1.0f);
             }
             return;
         }

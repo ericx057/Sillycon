@@ -113,7 +113,7 @@ Result<std::unique_ptr<KernelLibrary>> KernelLibrary::create(void* mtl_device, v
         const size_t n_base = size_t(Kernel::Count);
         const size_t n_wt = out->gemv_pipelines_.size();
         const size_t n_ap = out->attn_prefill_pipelines_.size();
-        const size_t total = n_base + 4 * n_wt + n_ap;
+        const size_t total = n_base + 5 * n_wt + n_ap;
         std::atomic<bool> failed{false};
         std::mutex err_mu;
         std::string err_msg;
@@ -168,8 +168,10 @@ Result<std::unique_ptr<KernelLibrary>> KernelLibrary::create(void* mtl_device, v
                     MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
                     const uint32_t type = kargs::kWeightTypes[i];
                     const uint32_t rows = gemv_rows(type);
+                    const bool xh = false;
                     [fc setConstantValue:&type type:MTLDataTypeUInt atIndex:0];
                     [fc setConstantValue:&rows type:MTLDataTypeUInt atIndex:1];
+                    [fc setConstantValue:&xh type:MTLDataTypeBool atIndex:3];
                     id<MTLFunction> gfn = [lib newFunctionWithName:@"k_gemm_bn32" constantValues:fc error:&local_err];
                     if (!gfn) { (*record_err_ptr)("missing kernel k_gemm_bn32"); return; }
                     id<MTLComputePipelineState> gps = [dev newComputePipelineStateWithFunction:gfn error:&local_err];
@@ -189,8 +191,22 @@ Result<std::unique_ptr<KernelLibrary>> KernelLibrary::create(void* mtl_device, v
                     id<MTLComputePipelineState> gps = [dev newComputePipelineStateWithFunction:gfn error:&local_err];
                     if (!gps) { (*record_err_ptr)("gemm half pipeline failed for weight type " + std::to_string(type)); return; }
                     raw_out->gemmh_pipelines_[i] = (__bridge_retained void*)gps;
-                } else {
+                } else if (idx < n_base + 5 * n_wt) {
                     const size_t i = idx - n_base - 4 * n_wt;
+                    MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
+                    const uint32_t type = kargs::kWeightTypes[i];
+                    const uint32_t rows = gemv_rows(type);
+                    const bool xh = true;
+                    [fc setConstantValue:&type type:MTLDataTypeUInt atIndex:0];
+                    [fc setConstantValue:&rows type:MTLDataTypeUInt atIndex:1];
+                    [fc setConstantValue:&xh type:MTLDataTypeBool atIndex:3];
+                    id<MTLFunction> gfn = [lib newFunctionWithName:@"k_gemm_bn32" constantValues:fc error:&local_err];
+                    if (!gfn) { (*record_err_ptr)("missing kernel k_gemm_bn32"); return; }
+                    id<MTLComputePipelineState> gps = [dev newComputePipelineStateWithFunction:gfn error:&local_err];
+                    if (!gps) { (*record_err_ptr)("gemm32 half pipeline failed for weight type " + std::to_string(type)); return; }
+                    raw_out->gemm32h_pipelines_[i] = (__bridge_retained void*)gps;
+                } else {
+                    const size_t i = idx - n_base - 5 * n_wt;
                     MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
                     const uint32_t hd = kargs::kAttnPrefillHeadDims[i];
                     [fc setConstantValue:&hd type:MTLDataTypeUInt atIndex:2];
@@ -222,6 +238,9 @@ KernelLibrary::~KernelLibrary() {
         if (p) CFRelease(p);
     }
     for (void* p : gemm32_pipelines_) {
+        if (p) CFRelease(p);
+    }
+    for (void* p : gemm32h_pipelines_) {
         if (p) CFRelease(p);
     }
     for (void* p : attn_prefill_pipelines_) {
@@ -346,9 +365,9 @@ void* KernelLibrary::gemm_pipeline(uint32_t weight_type, bool x_half) const {
     return nullptr;
 }
 
-void* KernelLibrary::gemm32_pipeline(uint32_t weight_type) const {
+void* KernelLibrary::gemm32_pipeline(uint32_t weight_type, bool x_half) const {
     for (size_t i = 0; i < std::size(kargs::kWeightTypes); ++i) {
-        if (kargs::kWeightTypes[i] == weight_type) return gemm32_pipelines_[i];
+        if (kargs::kWeightTypes[i] == weight_type) return x_half ? gemm32h_pipelines_[i] : gemm32_pipelines_[i];
     }
     return nullptr;
 }
@@ -360,7 +379,7 @@ void GpuEncoder::gemm(const kargs::GemmDesc* descs, size_t count) {
         const bool use32 = batch.d[0].n_tok <= kargs::kGemmBN32 && batch.d[0].n_mats == 0;
         const size_t bytes = offsetof(kargs::GemmArgs, d) + batch.n_desc * sizeof(kargs::GemmDesc);
         const bool xh = (batch.d[0].flags & kargs::kGemmXHalf) != 0;
-        void* pipe = use32 ? lib_.gemm32_pipeline(batch.d[0].type) : lib_.gemm_pipeline(batch.d[0].type, xh);
+        void* pipe = use32 ? lib_.gemm32_pipeline(batch.d[0].type, xh) : lib_.gemm_pipeline(batch.d[0].type, xh);
         const uint32_t th = use32 ? kargs::kGemmThreads32 : kargs::kGemmThreads;
         dispatch_pipeline(pipe, &batch, bytes, {tiles}, {th}, barrier);
         batch.n_desc = 0;
@@ -393,7 +412,7 @@ void GpuEncoder::gemm_indirect(const kargs::GemmDesc* descs, size_t count, void*
     auto submit = [&](bool barrier) {
         const size_t bytes = offsetof(kargs::GemmArgs, d) + batch.n_desc * sizeof(kargs::GemmDesc);
         const bool xh = (batch.d[0].flags & kargs::kGemmXHalf) != 0;
-        void* pipe = use32 ? lib_.gemm32_pipeline(batch.d[0].type) : lib_.gemm_pipeline(batch.d[0].type, xh);
+        void* pipe = use32 ? lib_.gemm32_pipeline(batch.d[0].type, xh) : lib_.gemm_pipeline(batch.d[0].type, xh);
         const uint32_t th = use32 ? kargs::kGemmThreads32 : kargs::kGemmThreads;
         dispatch_indirect(pipe, &batch, bytes, indirect_buf, indirect_offset, {th}, barrier);
         batch.n_desc = 0;
@@ -464,7 +483,8 @@ Result<double> GpuEncoder::wait(bool spin) {
         return err("GPU command buffer failed");
     }
     const double start = first_cmd_ ? ((__bridge id<MTLCommandBuffer>)first_cmd_).GPUStartTime : cb.GPUStartTime;
-    return (cb.GPUEndTime - start) * 1000.0;
+    const double end = cb.GPUEndTime;
+    return (start > 0.0 && end >= start) ? (end - start) * 1000.0 : 0.0;
 }
 
 }  // namespace sillycon

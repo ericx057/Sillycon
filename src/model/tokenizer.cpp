@@ -36,7 +36,83 @@ std::string replace_all(std::string s, const std::string& from, const std::strin
     return s;
 }
 
+uint64_t fnv1a_pair(std::string_view a, std::string_view b) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : a) { h ^= c; h *= 1099511628211ULL; }
+    h ^= static_cast<unsigned char>(' ');
+    h *= 1099511628211ULL;
+    for (unsigned char c : b) { h ^= c; h *= 1099511628211ULL; }
+    return h == 0 ? 1ULL : h;
+}
+
+uint64_t fnv1a_str(std::string_view s) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
+    return h == 0 ? 1ULL : h;
+}
+
 }  // namespace
+
+void Tokenizer::build_merge_table(const std::vector<std::string>& merges) {
+    merge_arena_.clear();
+    merge_table_.clear();
+    if (merges.empty()) return;
+
+    size_t total_chars = 0;
+    for (const auto& m : merges) total_chars += m.size();
+    merge_arena_.reserve(total_chars);
+
+    size_t slots = 16;
+    while (slots < merges.size() * 2) slots <<= 1;
+    merge_table_.assign(slots, MergeSlot{});
+    const size_t mask = slots - 1;
+
+    uint32_t rank = 0;
+    for (const auto& m : merges) {
+        if (m.size() > 65535) { ++rank; continue; }
+        const uint64_t h = fnv1a_str(m);
+        size_t idx = static_cast<size_t>(h) & mask;
+        while (merge_table_[idx].hash != 0) {
+            if (merge_table_[idx].hash == h &&
+                merge_table_[idx].len == m.size() &&
+                std::string_view(merge_arena_.data() + merge_table_[idx].off, merge_table_[idx].len) == m) {
+                merge_table_[idx].rank = rank;
+                goto next_merge;
+            }
+            idx = (idx + 1) & mask;
+        }
+        merge_table_[idx].hash = h;
+        merge_table_[idx].off = static_cast<uint32_t>(merge_arena_.size());
+        merge_table_[idx].len = static_cast<uint16_t>(m.size());
+        merge_table_[idx].rank = rank;
+        merge_arena_.append(m);
+    next_merge:
+        ++rank;
+    }
+}
+
+bool Tokenizer::find_merge_rank(std::string_view a, std::string_view b, uint32_t& out_rank) const noexcept {
+    if (merge_table_.empty()) return false;
+    const size_t total_len = a.size() + 1 + b.size();
+    if (total_len > 65535) return false;
+    const uint64_t h = fnv1a_pair(a, b);
+    const size_t mask = merge_table_.size() - 1;
+    size_t idx = static_cast<size_t>(h) & mask;
+    while (merge_table_[idx].hash != 0) {
+        const auto& s = merge_table_[idx];
+        if (s.hash == h && s.len == total_len) {
+            const char* p = merge_arena_.data() + s.off;
+            if (p[a.size()] == ' ' &&
+                std::string_view(p, a.size()) == a &&
+                std::string_view(p + a.size() + 1, b.size()) == b) {
+                out_rank = s.rank;
+                return true;
+            }
+        }
+        idx = (idx + 1) & mask;
+    }
+    return false;
+}
 
 Tokenizer Tokenizer::from_vocab_and_merges(
     std::vector<std::string> vocab,
@@ -51,6 +127,7 @@ Tokenizer Tokenizer::from_vocab_and_merges(
     tok.bos_id_ = bos_id;
     tok.eos_id_ = eos_id;
     tok.unk_id_ = unk_id;
+    tok.token_to_id_.reserve(tok.id_to_token_.size());
     for (uint32_t i = 0; i < tok.id_to_token_.size(); ++i) {
         tok.token_to_id_[tok.id_to_token_[i]] = i;
         if (i < token_types.size() && (token_types[i] == 3 || token_types[i] == 4)) {
@@ -60,10 +137,7 @@ Tokenizer Tokenizer::from_vocab_and_merges(
     }
     std::sort(tok.special_tokens_.begin(), tok.special_tokens_.end(),
               [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
-    uint32_t rank = 0;
-    for (const auto& m : merges) {
-        tok.merge_ranks_[m] = rank++;
-    }
+    tok.build_merge_table(merges);
     tok.uses_gpt2_bytes_ = tok.token_to_id_.find("\xC4\xA0") != tok.token_to_id_.end();
     return tok;
 }
@@ -140,15 +214,17 @@ Result<Tokenizer> Tokenizer::load_from_dir(const std::string& model_dir) {
               [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
 
     if (const auto* merges = model->find("merges"); merges && merges->is_array()) {
-        uint32_t rank = 0;
+        std::vector<std::string> merge_list;
+        merge_list.reserve(merges->as_array().size());
         for (const auto& m : merges->as_array()) {
             if (m.is_string()) {
-                tok.merge_ranks_[m.as_string()] = rank++;
+                merge_list.push_back(m.as_string());
             } else if (m.is_array() && m.as_array().size() == 2 &&
                        m.as_array()[0].is_string() && m.as_array()[1].is_string()) {
-                tok.merge_ranks_[m.as_array()[0].as_string() + " " + m.as_array()[1].as_string()] = rank++;
+                merge_list.push_back(m.as_array()[0].as_string() + " " + m.as_array()[1].as_string());
             }
         }
+        tok.build_merge_table(merge_list);
     }
 
     tok.uses_gpt2_bytes_ = tok.token_to_id_.find("\xC4\xA0") != tok.token_to_id_.end();
@@ -175,7 +251,7 @@ std::vector<uint32_t> Tokenizer::encode_segment(const std::string& segment) cons
             transformed = replace_all(transformed, "\r", "\xC4\x8D");
         }
 
-        if (merge_ranks_.empty()) {
+        if (merge_table_.empty()) {
             std::vector<uint32_t> ids;
             size_t pos = 0;
             while (pos < transformed.size()) {
@@ -217,9 +293,9 @@ std::vector<uint32_t> Tokenizer::encode_segment(const std::string& segment) cons
             uint32_t best_rank = std::numeric_limits<uint32_t>::max();
             size_t best_idx = std::string::npos;
             for (size_t i = 0; i + 1 < symbols.size(); ++i) {
-                auto it = merge_ranks_.find(symbols[i] + " " + symbols[i + 1]);
-                if (it != merge_ranks_.end() && it->second < best_rank) {
-                    best_rank = it->second;
+                uint32_t rank = 0;
+                if (find_merge_rank(symbols[i], symbols[i + 1], rank) && rank < best_rank) {
+                    best_rank = rank;
                     best_idx = i;
                 }
             }
@@ -244,7 +320,7 @@ std::vector<uint32_t> Tokenizer::encode_segment(const std::string& segment) cons
         return out;
     };
 
-    if (merge_ranks_.empty() || segment.size() <= 48) {
+    if (merge_table_.empty()) {
         return encode_piece(segment);
     }
 
@@ -255,6 +331,12 @@ std::vector<uint32_t> Tokenizer::encode_segment(const std::string& segment) cons
         if (segment[i] == '\n' || segment[i] == '\r') {
             ++i;
             while (i < segment.size() && (segment[i] == '\n' || segment[i] == '\r') && (i - start) < 16) ++i;
+        } else if ((segment[i] == ' ' || segment[i] == '\t') &&
+                   i + 1 < segment.size() && (segment[i + 1] == ' ' || segment[i + 1] == '\t')) {
+            while (i < segment.size() && (segment[i] == ' ' || segment[i] == '\t') && (i - start) < 32) ++i;
+            if (i < segment.size() && segment[i] != '\n' && segment[i] != '\r' && (i - start) > 1) {
+                --i;
+            }
         } else {
             if (segment[i] == ' ' || segment[i] == '\t') ++i;
             while (i < segment.size() && segment[i] != ' ' && segment[i] != '\n' &&

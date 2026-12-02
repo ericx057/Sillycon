@@ -95,6 +95,7 @@ set(SILLYCON_SOURCES
     src/server/http_server.cpp
     src/server/openai_protocol.cpp
     src/server/opencode_config.cpp
+    src/server/prefix_cache.cpp
     src/server/skill_lut.cpp
     src/server/skill_mcp_server.cpp
 )
@@ -137,3 +138,4 @@ add_sillycon_test(test_skill_mcp tests/test_skill_mcp.cpp)
 add_sillycon_test(test_gguf_and_fused_kernels tests/test_gguf_and_fused_kernels.mm)
 add_sillycon_test(test_ring_buffer tests/test_ring_buffer.cpp)
 add_sillycon_test(test_runtime_kernels tests/test_runtime_kernels.mm)
+add_sillycon_test(test_prefix_cache tests/test_prefix_cache.cpp)

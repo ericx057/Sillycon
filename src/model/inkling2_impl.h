@@ -55,7 +55,7 @@ struct MatList {
     void push(const Mat& m) { v[n++] = m; }
 };
 
-void encode_matmul(GpuEncoder& e, const MatList& mats, uint32_t n_tok);
+void encode_matmul(GpuEncoder& e, const MatList& mats, uint32_t n_tok, uint32_t gemm_flags = 0);
 
 struct Inkling2Layer {
     TensorRef attn_norm, q_norm, k_norm, v_norm;
@@ -108,8 +108,11 @@ struct Inkling2Runner::Impl {
     Inkling2Acts a{};
     std::vector<Inkling2Slot> slots;
     Inkling2StepTiming timing;
+    std::unique_ptr<GpuEncoder> pre_encoded;
+    uint32_t pre_pos = 0;
 
     ~Impl() {
+        pre_encoded.reset();
         if (residency) {
             if (queue) [queue removeResidencySet:residency];
             [residency endResidency];
@@ -130,19 +133,22 @@ struct Inkling2Runner::Impl {
 
     void encode_layer(GpuEncoder& e, uint32_t slot, uint32_t ip, uint32_t pos, uint32_t n_tok, PtrList& blocks,
                       const gpu_ptr* msgs);
-    void encode_attention(GpuEncoder& e, const Inkling2Slot& slot, const Inkling2Layer& L, uint32_t pos,
+    bool encode_attention(GpuEncoder& e, const Inkling2Slot& slot, const Inkling2Layer& L, uint32_t pos,
                           uint32_t n_tok);
-    void encode_moe(GpuEncoder& e, const Inkling2Layer& L, uint32_t n_tok);
+    void encode_moe(GpuEncoder& e, const Inkling2Layer& L, uint32_t n_tok, uint32_t xh);
     kargs::GemmDesc grouped(const TensorRef& w, const TensorRef& scale, gpu_ptr x, gpu_ptr y, uint32_t rows,
-                            uint32_t cols, uint32_t n_tok, uint32_t x_div, bool y_map) const;
+                            uint32_t cols, uint32_t n_tok, uint32_t x_div, bool y_map, uint32_t flags = 0) const;
     void encode_controls(GpuEncoder& e, const Inkling2Layer& L, uint32_t first, uint32_t count, const gpu_ptr* cur,
                          const gpu_ptr* msg, gpu_ptr* out, uint32_t n_tok);
     void encode_mix(GpuEncoder& e, const PtrList& pre, gpu_ptr raw, gpu_ptr query, uint32_t nq,
                     const gpu_ptr* outs, uint32_t n_tok = 1);
     void encode_norm(GpuEncoder& e, std::initializer_list<kargs::NormDesc> descs, float eps, uint32_t n_tok = 1);
     void encode_copy(GpuEncoder& e, gpu_ptr src, gpu_ptr dst, uint32_t n);
-    void encode_forward(GpuEncoder& e, uint32_t pos, uint32_t n_tok);
+    void encode_forward(GpuEncoder& e, uint32_t pos, uint32_t n_tok, bool allow_flush = true);
+    void encode_output_head(GpuEncoder& e);
+    Result<uint32_t> step_token(uint32_t token, uint32_t pos, std::vector<float>* logits);
     Result<uint32_t> prefill_tokens(const uint32_t* tokens, size_t count, uint32_t pos, std::vector<float>* logits);
+    Result<void> prefill_tokens_only(const uint32_t* tokens, size_t count, uint32_t pos);
     Result<uint32_t> finish(GpuEncoder& e, uint32_t last, std::vector<float>* logits,
                             std::chrono::steady_clock::time_point wall0);
 };

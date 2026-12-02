@@ -57,7 +57,8 @@ public:
     GgufFile(const GgufFile&) = delete;
     GgufFile& operator=(const GgufFile&) = delete;
 
-    static Result<std::unique_ptr<GgufFile>> open(const std::string& path);
+    static Result<std::unique_ptr<GgufFile>> open(const std::string& path, bool load_tokenizer_arrays = true);
+    void release_metadata();
 
     [[nodiscard]] const uint8_t* data() const { return static_cast<const uint8_t*>(map_); }
     [[nodiscard]] size_t size() const { return size_; }

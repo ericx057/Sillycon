@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdlib>
 
 namespace sillycon::server_detail {
 
@@ -233,11 +234,8 @@ std::string format_inkling2_prompt(
                         args_obj = *args;
                     }
                 }
-                JsonValue::Object inv;
-                inv["name"] = name->as_string();
-                inv["args"] = std::move(args_obj);
-                prompt += "<|message_model|>" + name->as_string() + "<|content_invoke_tool_json|>" +
-                          JsonValue(std::move(inv)).dump() + "<|end_message|>";
+                prompt += "<|message_model|>" + name->as_string() + "<|content_invoke_tool_json|>{\"name\":" +
+                          JsonValue(name->as_string()).dump() + ",\"args\":" + args_obj.dump() + "}<|end_message|>";
             }
         }
 
@@ -387,6 +385,9 @@ Result<ParsedChatRequest> parse_chat_request(const std::string& body, const Toke
             req.params.stop_token_ids.push_back(*id);
         }
         std::string effort = "0.2";
+        if (const char* env_eff = std::getenv("SILLYCON_REASONING_EFFORT"); env_eff && *env_eff != '\0') {
+            effort = env_eff;
+        }
         if (const auto* re = obj.find("reasoning_effort"); re && re->is_string()) {
             const std::string& e = re->as_string();
             if (e == "none") effort = "0";
@@ -395,8 +396,20 @@ Result<ParsedChatRequest> parse_chat_request(const std::string& body, const Toke
             else if (e == "medium") effort = "0.7";
             else if (e == "high") effort = "0.9";
             else if (e == "xhigh" || e == "max") effort = "0.99";
+        } else if (!req.tools_enabled && msgs->as_array().size() <= 2) {
+            const std::string last_user = extract_message_content(msgs->as_array().back());
+            if (last_user.size() < 512 &&
+                (last_user.find("Reply with only") != std::string::npos ||
+                 last_user.find("Return only") != std::string::npos ||
+                 last_user.find("Output only") != std::string::npos)) {
+                effort = "0";
+            }
         }
         req.prompt = format_inkling2_prompt(msgs->as_array(), obj.find("tools"), tool_choice_none, effort);
+        if (effort == "0" && !req.tools_enabled) {
+            req.prompt += "<|message_model|><|content_text|>";
+            req.inkling2_starts_in_text = true;
+        }
         return req;
     }
 

@@ -65,10 +65,12 @@ struct GemvDesc {
     uint32_t bias_stride;
     uint32_t accumulate;
     float out_scale;
-    uint32_t _pad;
+    uint32_t glu_op = 0;
     gpu_ptr w_up = 0;
+    float glu_alpha = 0.0f;
+    float glu_beta = 0.0f;
 };
-static_assert(sizeof(GemvDesc) == 112);
+static_assert(sizeof(GemvDesc) == 120);
 
 constexpr uint32_t kAttnPrefillBQ = 64;
 constexpr uint32_t kAttnPrefillBK = 64;
@@ -277,6 +279,8 @@ struct GluArgs {
     uint32_t op;
     float alpha;
     float beta;
+    uint32_t out_half = 0;
+    uint32_t _pad = 0;
 };
 
 struct MoeGroupArgs {

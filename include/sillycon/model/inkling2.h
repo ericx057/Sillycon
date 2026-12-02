@@ -81,6 +81,14 @@ struct Inkling2StateSnapshot {
     std::vector<uint8_t> ephemeral_kv;
 };
 
+struct Inkling2FullSnapshot {
+    std::vector<uint32_t> tokens;
+    uint32_t prefix_len = 0;
+    uint32_t kv_cache_type = 0;
+    uint32_t n_slots = 0;
+    std::vector<uint8_t> data;
+};
+
 class Inkling2Runner {
 public:
     ~Inkling2Runner();
@@ -91,14 +99,20 @@ public:
 
     Result<uint32_t> step(uint32_t token, uint32_t pos, std::vector<float>* logits = nullptr);
     Result<uint32_t> prefill(const std::vector<uint32_t>& tokens, uint32_t pos, std::vector<float>* logits = nullptr);
+    Result<void> prefill_only(const std::vector<uint32_t>& tokens, uint32_t pos);
     void reset();
     [[nodiscard]] Inkling2StateSnapshot snapshot_ephemeral_state(const std::vector<uint32_t>& tokens) const;
     bool restore_ephemeral_state(const Inkling2StateSnapshot& snapshot);
+    [[nodiscard]] Inkling2FullSnapshot snapshot_full_state(const std::vector<uint32_t>& tokens) const;
+    bool restore_full_state(const Inkling2FullSnapshot& snapshot);
+    bool restore_full_prefix(const Inkling2FullSnapshot& full, const Inkling2StateSnapshot& ephemeral);
 
     [[nodiscard]] const Inkling2Config& config() const;
+    [[nodiscard]] const Inkling2Options& options() const;
     [[nodiscard]] const Inkling2StepTiming& last_timing() const;
     [[nodiscard]] PoolStats pool_stats() const;
     [[nodiscard]] const float* raw_logits() const;
+    [[nodiscard]] const float* final_hidden() const;
 
 private:
     Inkling2Runner();

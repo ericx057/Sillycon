@@ -75,6 +75,10 @@ Result<void> ResidualToolRouter::upload_probe_buffers() {
     size_t w_bytes = weights_host_.size() * sizeof(float);
     size_t b_bytes = bias_host_.size() * sizeof(float);
     if (w_bytes == 0 || b_bytes == 0) return err("Empty probe weights");
+    if (!device_) {
+        ready_ = true;
+        return ok();
+    }
 
     auto wb = device_->alloc_shared(w_bytes, true);
     if (!wb) return wb.error();
@@ -266,6 +270,25 @@ ToolRouteDecision ResidualToolRouter::evaluate_scores(const std::vector<float>& 
         dec.skip_prefix_tokens = tool.fast_prefix_tokens;
     }
     return dec;
+}
+
+ToolRouteDecision ResidualToolRouter::evaluate_residual(const float* residual, uint32_t dim) const {
+    if (!ready_ || !residual || dim != hidden_size_ || tools_.empty()) return {};
+    const uint32_t num_classes = static_cast<uint32_t>(tools_.size() + 1);
+    float inv_norm = 1.0f;
+    if (cfg_.normalize_residual) {
+        double norm2 = 0.0;
+        for (uint32_t d = 0; d < dim; ++d) norm2 += static_cast<double>(residual[d]) * residual[d];
+        inv_norm = norm2 > 1e-12 ? static_cast<float>(1.0 / std::sqrt(norm2)) : 0.0f;
+    }
+    std::vector<float> scores(num_classes, 0.0f);
+    for (uint32_t c = 0; c < num_classes; ++c) {
+        const float* w = weights_host_.data() + static_cast<size_t>(c) * dim;
+        double acc = 0.0;
+        for (uint32_t d = 0; d < dim; ++d) acc += static_cast<double>(w[d]) * residual[d];
+        scores[c] = bias_host_[c] + static_cast<float>(acc * inv_norm);
+    }
+    return evaluate_scores(scores);
 }
 
 ResidualTapHook ResidualToolRouter::make_tap_hook(uint32_t token_offset) const {

@@ -111,7 +111,7 @@ public:
     [[nodiscard]] void* pipeline(Kernel k) const { return pipelines_[size_t(k)]; }
     [[nodiscard]] void* gemv_pipeline(uint32_t weight_type) const;
     [[nodiscard]] void* gemm_pipeline(uint32_t weight_type, bool x_half = false) const;
-    [[nodiscard]] void* gemm32_pipeline(uint32_t weight_type) const;
+    [[nodiscard]] void* gemm32_pipeline(uint32_t weight_type, bool x_half = false) const;
     [[nodiscard]] void* attn_prefill_pipeline(uint32_t head_dim) const;
     static size_t attn_prefill_tg_bytes(uint32_t head_dim);
     [[nodiscard]] void* queue() const { return queue_; }
@@ -130,6 +130,7 @@ private:
     std::array<void*, std::size(kargs::kWeightTypes)> gemv_pipelines_{};
     std::array<void*, std::size(kargs::kWeightTypes)> gemm_pipelines_{};
     std::array<void*, std::size(kargs::kWeightTypes)> gemm32_pipelines_{};
+    std::array<void*, std::size(kargs::kWeightTypes)> gemm32h_pipelines_{};
     std::array<void*, std::size(kargs::kWeightTypes)> gemmh_pipelines_{};
     std::array<void*, std::size(kargs::kAttnPrefillHeadDims)> attn_prefill_pipelines_{};
 };

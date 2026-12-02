@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -54,11 +55,21 @@ public:
     }
 
 private:
+    struct MergeSlot {
+        uint64_t hash = 0;
+        uint32_t off = 0;
+        uint32_t rank = 0;
+        uint16_t len = 0;
+    };
+
+    void build_merge_table(const std::vector<std::string>& merges);
+    [[nodiscard]] bool find_merge_rank(std::string_view a, std::string_view b, uint32_t& out_rank) const noexcept;
     std::vector<uint32_t> encode_segment(const std::string& segment) const;
 
     std::unordered_map<std::string, uint32_t> token_to_id_;
     std::vector<std::string> id_to_token_;
-    std::unordered_map<std::string, uint32_t> merge_ranks_;
+    std::string merge_arena_;
+    std::vector<MergeSlot> merge_table_;
     std::vector<std::pair<std::string, uint32_t>> special_tokens_;
     std::vector<bool> is_special_;
     bool uses_gpt2_bytes_ = false;

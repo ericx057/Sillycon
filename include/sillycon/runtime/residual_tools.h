@@ -88,6 +88,7 @@ public:
     [[nodiscard]] bool is_ready() const { return ready_ && !tools_.empty(); }
     [[nodiscard]] ResidualTapHook make_tap_hook(uint32_t token_offset = 0) const;
     [[nodiscard]] ToolRouteDecision evaluate_scores(const std::vector<float>& scores) const;
+    [[nodiscard]] ToolRouteDecision evaluate_residual(const float* residual, uint32_t dim) const;
     [[nodiscard]] const std::vector<ToolDefinition>& tools() const { return tools_; }
     [[nodiscard]] const ResidualToolConfig& config() const { return cfg_; }
 

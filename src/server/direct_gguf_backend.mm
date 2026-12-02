@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "sillycon/server/chat_backend.h"
+#include "sillycon/server/prefix_cache.h"
 #include "sillycon/model/decoder.h"
 #include "sillycon/model/gguf_file.h"
 #include "sillycon/model/inkling2.h"
@@ -24,7 +25,9 @@
 #include <chrono>
 #include <cstdio>
 #include <mutex>
+#include <optional>
 #include <random>
+#include <sys/stat.h>
 #include <type_traits>
 #include <vector>
 
@@ -145,6 +148,43 @@ uint32_t sample_from_raw_logits(
     return heap[keep - 1].id;
 }
 
+struct Inkling2PrefixCacheState {
+    static constexpr size_t kMinStashTokens = 2048;
+    static constexpr size_t kMinDiskTokens = 256;
+    static constexpr size_t kMaxStashBytes = 256ull * 1024ull * 1024ull;
+
+    Inkling2StateSnapshot prefill_snap;
+    Inkling2FullSnapshot stashed_full;
+    Inkling2StateSnapshot stashed_prefill_ephem;
+    DiskPrefixCache disk_cache{"", 0};
+    PrefixCacheModelKey model_key{};
+    std::optional<uint32_t> user_start_token;
+
+    void clear_stash() {
+        stashed_full.tokens.clear();
+        stashed_full.tokens.shrink_to_fit();
+        stashed_full.data.clear();
+        stashed_full.data.shrink_to_fit();
+        stashed_full.prefix_len = 0;
+        stashed_prefill_ephem.tokens.clear();
+        stashed_prefill_ephem.tokens.shrink_to_fit();
+        stashed_prefill_ephem.ephemeral_kv.clear();
+        stashed_prefill_ephem.ephemeral_kv.shrink_to_fit();
+    }
+};
+
+size_t find_system_prefix_boundary(const std::vector<uint32_t>& prompt_tokens,
+                                   std::optional<uint32_t> user_start_token) {
+    if (!user_start_token) return 0;
+    const uint32_t target = *user_start_token;
+    for (size_t i = 0; i < prompt_tokens.size(); ++i) {
+        if (prompt_tokens[i] == target) {
+            return (i >= Inkling2PrefixCacheState::kMinDiskTokens && i < prompt_tokens.size()) ? i : 0;
+        }
+    }
+    return 0;
+}
+
 template <class Runner>
 Result<GenerationResult> run_generation(
     Runner& runner,
@@ -156,7 +196,8 @@ Result<GenerationResult> run_generation(
     const std::string& prompt,
     const SamplingParams& params,
     std::vector<uint32_t>& cached_tokens,
-    Inkling2StateSnapshot* prefill_snap,
+    Inkling2PrefixCacheState* prefix_state,
+    const ResidualToolRouter* residual_router,
     const std::function<void(const std::string& piece)>& on_stream) {
     auto prompt_tokens = tokenizer.encode(prompt, add_bos);
     if (prompt_tokens.empty()) prompt_tokens.push_back(tokenizer.bos_id());
@@ -175,29 +216,116 @@ Result<GenerationResult> run_generation(
         return false;
     };
 
+    auto t_pre0 = std::chrono::steady_clock::now();
     size_t reuse = 0;
+    size_t sys_end = 0;
+    const char* cache_tier = "cold";
     if constexpr (std::is_same_v<Runner, Inkling2Runner>) {
+        const size_t p_len = prompt_tokens.size();
+        sys_end = prefix_state ? find_system_prefix_boundary(prompt_tokens, prefix_state->user_start_token) : 0;
+
+        enum class MatchTier { None, Live, LiveEphem, StashFull, StashPrefill, Disk };
+        MatchTier best_tier = MatchTier::None;
+        size_t best_len = 0;
+
         const size_t live_common = common_prefix_len(cached_tokens, prompt_tokens);
-        if (!cached_tokens.empty() && live_common == cached_tokens.size() && live_common < prompt_tokens.size()) {
-            reuse = live_common;
-        } else if (prefill_snap && !prefill_snap->tokens.empty()) {
-            const size_t snap_common = common_prefix_len(prefill_snap->tokens, prompt_tokens);
-            if (snap_common == prefill_snap->tokens.size() && snap_common < prompt_tokens.size() &&
-                runner.restore_ephemeral_state(*prefill_snap)) {
-                reuse = snap_common;
+        if (!cached_tokens.empty() && live_common == cached_tokens.size() && live_common < p_len) {
+            best_tier = MatchTier::Live;
+            best_len = live_common;
+        }
+        if (prefix_state && !prefix_state->prefill_snap.tokens.empty()) {
+            const size_t c = common_prefix_len(prefix_state->prefill_snap.tokens, prompt_tokens);
+            if (c == prefix_state->prefill_snap.tokens.size() && c < p_len && c > best_len) {
+                best_tier = MatchTier::LiveEphem;
+                best_len = c;
             }
         }
-        if (reuse == 0) {
+        if (prefix_state && !prefix_state->stashed_full.tokens.empty()) {
+            const size_t c1 = common_prefix_len(prefix_state->stashed_full.tokens, prompt_tokens);
+            if (c1 == prefix_state->stashed_full.tokens.size() && c1 < p_len && c1 > best_len) {
+                best_tier = MatchTier::StashFull;
+                best_len = c1;
+            }
+            if (!prefix_state->stashed_prefill_ephem.tokens.empty()) {
+                const size_t c2 = common_prefix_len(prefix_state->stashed_prefill_ephem.tokens, prompt_tokens);
+                if (c2 == prefix_state->stashed_prefill_ephem.tokens.size() && c2 < p_len && c2 > best_len) {
+                    best_tier = MatchTier::StashPrefill;
+                    best_len = c2;
+                }
+            }
+        }
+
+        std::optional<Inkling2FullSnapshot> disk_snap;
+        if (prefix_state && prefix_state->disk_cache.enabled() && sys_end > best_len && sys_end < p_len) {
+            std::vector<uint32_t> sys_toks(prompt_tokens.begin(),
+                                           prompt_tokens.begin() + static_cast<std::ptrdiff_t>(sys_end));
+            disk_snap = prefix_state->disk_cache.load(prefix_state->model_key, sys_toks);
+            if (disk_snap) {
+                best_tier = MatchTier::Disk;
+                best_len = sys_end;
+            }
+        }
+
+        auto stash_outgoing_if_valuable = [&]() {
+            if (!prefix_state || cached_tokens.size() < Inkling2PrefixCacheState::kMinStashTokens) return;
+            auto snap = runner.snapshot_full_state(cached_tokens);
+            if (!snap.data.empty() && snap.data.size() <= Inkling2PrefixCacheState::kMaxStashBytes) {
+                prefix_state->stashed_full = std::move(snap);
+                prefix_state->stashed_prefill_ephem = std::move(prefix_state->prefill_snap);
+            }
+        };
+
+        if (best_tier == MatchTier::Live) {
+            reuse = best_len;
+            cache_tier = "live";
+        } else if (best_tier == MatchTier::LiveEphem &&
+                   runner.restore_ephemeral_state(prefix_state->prefill_snap)) {
+            reuse = best_len;
+            cache_tier = "ephem";
+        } else if (best_tier == MatchTier::StashFull || best_tier == MatchTier::StashPrefill) {
+            Inkling2FullSnapshot incoming_full = std::move(prefix_state->stashed_full);
+            Inkling2StateSnapshot incoming_ephem = std::move(prefix_state->stashed_prefill_ephem);
+            prefix_state->clear_stash();
+            stash_outgoing_if_valuable();
+            bool restored = (best_tier == MatchTier::StashFull)
+                ? runner.restore_full_state(incoming_full)
+                : runner.restore_full_prefix(incoming_full, incoming_ephem);
+            if (restored) {
+                reuse = best_len;
+                cache_tier = (best_tier == MatchTier::StashFull) ? "stash" : "stash-pre";
+            } else {
+                runner.reset();
+            }
+        } else if (best_tier == MatchTier::Disk && disk_snap) {
+            if (p_len >= Inkling2PrefixCacheState::kMinStashTokens) {
+                prefix_state->clear_stash();
+            }
+            stash_outgoing_if_valuable();
+            if (runner.restore_full_state(*disk_snap)) {
+                reuse = best_len;
+                cache_tier = "disk";
+            } else {
+                runner.reset();
+            }
+        } else {
+            if (prefix_state && p_len >= Inkling2PrefixCacheState::kMinStashTokens) {
+                prefix_state->clear_stash();
+            }
+            stash_outgoing_if_valuable();
             runner.reset();
+        }
+
+        if (reuse == 0) {
             cached_tokens.clear();
-            if (prefill_snap) {
-                prefill_snap->tokens.clear();
-                prefill_snap->ephemeral_kv.clear();
+            if (prefix_state) {
+                prefix_state->prefill_snap.tokens.clear();
+                prefix_state->prefill_snap.ephemeral_kv.clear();
             }
         }
     } else {
         const size_t live_common = common_prefix_len(cached_tokens, prompt_tokens);
         reuse = std::min(live_common, prompt_tokens.size() - 1);
+        if (reuse > 0) cache_tier = "live";
         if (reuse == 0) {
             runner.reset();
             cached_tokens.clear();
@@ -225,10 +353,34 @@ Result<GenerationResult> run_generation(
         }
     };
 
-    std::vector<uint32_t> delta_tokens(prompt_tokens.begin() + static_cast<std::ptrdiff_t>(reuse), prompt_tokens.end());
+    size_t prefill_start = reuse;
+    if constexpr (std::is_same_v<Runner, Inkling2Runner>) {
+        if (prefix_state && prefix_state->disk_cache.enabled() &&
+            sys_end >= Inkling2PrefixCacheState::kMinDiskTokens &&
+            sys_end < prompt_tokens.size() && prefill_start < sys_end) {
+            std::vector<uint32_t> sys_delta(
+                prompt_tokens.begin() + static_cast<std::ptrdiff_t>(prefill_start),
+                prompt_tokens.begin() + static_cast<std::ptrdiff_t>(sys_end));
+            auto sys_res = runner.prefill_only(sys_delta, static_cast<uint32_t>(prefill_start));
+            if (!sys_res) {
+                runner.reset();
+                cached_tokens.clear();
+                return sys_res.error();
+            }
+            result.telemetry.gpu_ms += runner.last_timing().gpu_ms;
+            std::vector<uint32_t> sys_prefix(
+                prompt_tokens.begin(),
+                prompt_tokens.begin() + static_cast<std::ptrdiff_t>(sys_end));
+            auto sys_snap = runner.snapshot_full_state(sys_prefix);
+            prefix_state->disk_cache.save(prefix_state->model_key, sys_snap);
+            prefill_start = sys_end;
+        }
+    }
 
-    auto t_pre0 = std::chrono::steady_clock::now();
-    auto pre_res = runner.prefill(delta_tokens, static_cast<uint32_t>(reuse), lp);
+    std::vector<uint32_t> delta_tokens(
+        prompt_tokens.begin() + static_cast<std::ptrdiff_t>(prefill_start), prompt_tokens.end());
+
+    auto pre_res = runner.prefill(delta_tokens, static_cast<uint32_t>(prefill_start), lp);
     if (!pre_res) {
         runner.reset();
         cached_tokens.clear();
@@ -241,20 +393,64 @@ Result<GenerationResult> run_generation(
 
     cached_tokens = prompt_tokens;
     if constexpr (std::is_same_v<Runner, Inkling2Runner>) {
-        if (prefill_snap) {
-            *prefill_snap = runner.snapshot_ephemeral_state(prompt_tokens);
+        if (prefix_state) {
+            prefix_state->prefill_snap = runner.snapshot_ephemeral_state(prompt_tokens);
         }
     }
 
     uint32_t next_tok = pick_token(pre_res.value());
-
     uint32_t pos = static_cast<uint32_t>(prompt_tokens.size());
     uint32_t max_gen = std::min<uint32_t>(
         params.max_tokens,
         max_ctx > pos ? (max_ctx - pos) : 0u);
+    uint32_t step = 0;
+
+    if constexpr (std::is_same_v<Runner, Inkling2Runner>) {
+        if (residual_router && residual_router->is_ready() && max_gen > 0) {
+            auto dec = residual_router->evaluate_residual(runner.final_hidden(), runner.config().n_embd);
+            if (dec.action == ToolRouteAction::DirectEarlyExitDispatch) {
+                ToolCallEvent ev;
+                ev.tool_name = std::move(dec.tool_name);
+                ev.arguments_json = std::move(dec.arguments_json);
+                ev.confidence = dec.confidence;
+                ev.early_exited = true;
+                ev.skipped_tokens = static_cast<uint32_t>(dec.skip_prefix_tokens.size());
+                result.tool_calls.push_back(std::move(ev));
+                result.finish_reason = "tool_calls";
+                std::fprintf(stderr,
+                             "[sillycon] req=%llu prompt=%zu (cached=%zu/%s, prefill=%.0fms) residual-early-exit\n",
+                             static_cast<unsigned long long>(req_id),
+                             prompt_tokens.size(),
+                             reuse,
+                             cache_tier,
+                             result.telemetry.prefill_ms);
+                return result;
+            }
+            if (dec.action == ToolRouteAction::SkipBoilerplateFastPath &&
+                !dec.skip_prefix_tokens.empty() &&
+                dec.skip_prefix_tokens.size() < max_gen &&
+                pos + dec.skip_prefix_tokens.size() < max_ctx) {
+                auto skip_res = runner.prefill(dec.skip_prefix_tokens, pos, lp);
+                if (skip_res) {
+                    result.telemetry.gpu_ms += runner.last_timing().gpu_ms;
+                    for (uint32_t tok : dec.skip_prefix_tokens) {
+                        result.token_ids.push_back(tok);
+                        cached_tokens.push_back(tok);
+                        std::string piece = tokenizer.decode_token(tok);
+                        result.text += piece;
+                        if (on_stream) on_stream(piece);
+                        ++result.telemetry.generated_tokens;
+                        ++step;
+                    }
+                    pos += static_cast<uint32_t>(dec.skip_prefix_tokens.size());
+                    next_tok = pick_token(skip_res.value());
+                }
+            }
+        }
+    }
 
     auto t_dec0 = std::chrono::steady_clock::now();
-    for (uint32_t step = 0; step < max_gen; ++step) {
+    for (; step < max_gen; ++step) {
         if (is_stop(next_tok)) {
             result.finish_reason = "stop";
             break;
@@ -284,10 +480,11 @@ Result<GenerationResult> run_generation(
     result.telemetry.decode_ms =
         std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
     std::fprintf(stderr,
-                 "[sillycon] req=%llu prompt=%zu (cached=%zu, prefill=%.0fms) gen=%llu (%.1f tok/s)\n",
+                 "[sillycon] req=%llu prompt=%zu (cached=%zu/%s, prefill=%.0fms) gen=%llu (%.1f tok/s)\n",
                  static_cast<unsigned long long>(req_id),
                  prompt_tokens.size(),
                  reuse,
+                 cache_tier,
                  result.telemetry.prefill_ms,
                  static_cast<unsigned long long>(result.telemetry.generated_tokens),
                  result.telemetry.decode_tps());
@@ -301,7 +498,8 @@ struct DirectGgufBackend::Impl {
     std::unique_ptr<DecoderRunner> decoder;
     std::vector<uint32_t> stop_ids;
     std::vector<uint32_t> cached_tokens;
-    Inkling2StateSnapshot prefill_snap;
+    Inkling2PrefixCacheState prefix_state;
+    std::shared_ptr<ResidualToolRouter> residual_router;
     bool add_bos = true;
     uint64_t next_req_id = 1;
     TelemetrySnapshot cumulative;
@@ -311,7 +509,7 @@ struct DirectGgufBackend::Impl {
 DirectGgufBackend::~DirectGgufBackend() = default;
 
 Result<DirectGgufInfo> DirectGgufBackend::inspect(const std::string& gguf_path) {
-    auto f = GgufFile::open(gguf_path);
+    auto f = GgufFile::open(gguf_path, false);
     if (!f) return f.error();
     auto arch_res = f.value()->str("general.architecture");
     if (!arch_res) return arch_res.error();
@@ -392,6 +590,21 @@ Result<std::unique_ptr<DirectGgufBackend>> DirectGgufBackend::create(
         auto r = Inkling2Runner::create(gguf_path, opts);
         if (!r) return r.error();
         backend->impl_->inkling2 = std::move(r.value());
+        struct stat st{};
+        if (::stat(gguf_path.c_str(), &st) == 0) {
+            const auto& cfg = backend->impl_->inkling2->config();
+            auto& ps = backend->impl_->prefix_state;
+            ps.disk_cache = DiskPrefixCache::create_default();
+            ps.model_key.model_file_size = static_cast<uint64_t>(st.st_size);
+            ps.model_key.model_mtime_sec = static_cast<int64_t>(st.st_mtime);
+            ps.model_key.kv_cache_type = (opts.kv_cache == KvCacheType::TQ4) ? 1u : 0u;
+            ps.model_key.n_slots = cfg.n_slots();
+            ps.model_key.n_head_kv = cfg.n_head_kv;
+            ps.model_key.head_dim = cfg.head_dim;
+            ps.model_key.conv_len = cfg.conv_len;
+            ps.model_key.n_embd = cfg.n_embd;
+            ps.user_start_token = backend->tokenizer_.token_id("<|message_user|>");
+        }
     } else {
         auto r = DecoderRunner::create(gguf_path, opts);
         if (!r) return r.error();
@@ -410,9 +623,9 @@ Result<GenerationResult> DirectGgufBackend::generate(
 
     Result<GenerationResult> res = impl_->inkling2
         ? run_generation(*impl_->inkling2, tokenizer_, impl_->stop_ids, impl_->add_bos, max_ctx_, req_id, prompt, params,
-                         impl_->cached_tokens, &impl_->prefill_snap, on_stream)
+                         impl_->cached_tokens, &impl_->prefix_state, impl_->residual_router.get(), on_stream)
         : run_generation(*impl_->decoder, tokenizer_, impl_->stop_ids, impl_->add_bos, max_ctx_, req_id, prompt, params,
-                         impl_->cached_tokens, nullptr, on_stream);
+                         impl_->cached_tokens, nullptr, nullptr, on_stream);
 
     if (res) {
         const auto& t = res.value().telemetry;
@@ -424,6 +637,16 @@ Result<GenerationResult> DirectGgufBackend::generate(
         impl_->cumulative.gpu_ms += t.gpu_ms;
     }
     return res;
+}
+
+void DirectGgufBackend::set_residual_tool_router(std::shared_ptr<ResidualToolRouter> router) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->residual_router = std::move(router);
+}
+
+std::shared_ptr<ResidualToolRouter> DirectGgufBackend::residual_tool_router() const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->residual_router;
 }
 
 TelemetrySnapshot DirectGgufBackend::telemetry() const {

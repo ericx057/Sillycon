@@ -158,7 +158,7 @@ int run_model(const RunOptions& o) {
 }
 
 int cmd_run(const RunOptions& o) {
-    auto f = GgufFile::open(o.model);
+    auto f = GgufFile::open(o.model, false);
     if (!f) {
         std::cerr << "Error: " << f.error().message << "\n";
         return 1;

@@ -488,6 +488,8 @@ struct GluArgs {
     uint op;
     float alpha;
     float beta;
+    uint out_half;
+    uint _pad;
 };
 
 kernel void k_glu(constant GluArgs& a [[buffer(0)]],
@@ -508,12 +510,21 @@ kernel void k_glu(constant GluArgs& a [[buffer(0)]],
                          glu_apply(a.op, g.z, u.z, a.alpha, a.beta),
                          glu_apply(a.op, g.w, u.w, a.alpha, a.beta));
         }
-        ((device float4*)a.out)[ulong(gid.y) * n4 + i] = res;
+        if (a.out_half) {
+            ((device half4*)((device half*)a.out))[ulong(gid.y) * n4 + i] = half4(res);
+        } else {
+            ((device float4*)a.out)[ulong(gid.y) * n4 + i] = res;
+        }
         return;
     }
     if (i >= a.n) return;
     const ulong in = ulong(gid.y) * a.in_stride + i;
-    a.out[ulong(gid.y) * a.n + i] = glu_apply(a.op, a.gate[in], a.up[in], a.alpha, a.beta);
+    const float res = glu_apply(a.op, a.gate[in], a.up[in], a.alpha, a.beta);
+    if (a.out_half) {
+        ((device half*)a.out)[ulong(gid.y) * a.n + i] = half(res);
+    } else {
+        a.out[ulong(gid.y) * a.n + i] = res;
+    }
 }
 
 struct WeightedSumArgs {

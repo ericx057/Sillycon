@@ -66,10 +66,18 @@ inline half4 e2m1x4(ushort4 n) {
     return as_type<half4>(ushort4(((n & 8) << 12) | ((n & 7) << 9)));
 }
 
+inline float ue4m3_bits_to_float(uint x) {
+    const uint e = (x >> 3) & 0xF;
+    const uint m = x & 0x7;
+    const float normal = as_type<float>(((e + 120) << 23) | (m << 20));
+    const float v = e == 0 ? float(m) * 0x1p-9f : normal;
+    return x == 0x7F ? 0.0f : v;
+}
+
 inline void load16_nvfp4(device const uchar* row, uint c, thread float4* o) {
     device const uchar* blk = row + (c >> 2) * 36;
     const uint s = c & 3;
-    const float d = ue4m3_to_float(blk[s]) * 32768.0f;
+    const float d = ue4m3_bits_to_float(blk[s]) * 16384.0f;
     device const uint* qs = (device const uint*)(blk + 4 + s * 8);
     for (uint j = 0; j < 2; ++j) {
         const uint v = qs[j];
@@ -78,6 +86,18 @@ inline void load16_nvfp4(device const uchar* row, uint c, thread float4* o) {
         o[j] = float4(e2m1x4(lo)) * d;
         o[2 + j] = float4(e2m1x4(hi)) * d;
     }
+}
+
+inline void load16_nvfp4_half(device const uchar* row, uint c, thread half4* o) {
+    device const uchar* blk = row + (c >> 2) * 36;
+    const uint s = c & 3;
+    const float d = ue4m3_bits_to_float(blk[s]) * 16384.0f;
+    device const uint* qs = (device const uint*)(blk + 4 + s * 8);
+    const uint v0 = qs[0], v1 = qs[1];
+    o[0] = half4(float4(e2m1x4(ushort4(v0 & 0xF, (v0 >> 8) & 0xF, (v0 >> 16) & 0xF, (v0 >> 24) & 0xF))) * d);
+    o[1] = half4(float4(e2m1x4(ushort4(v1 & 0xF, (v1 >> 8) & 0xF, (v1 >> 16) & 0xF, (v1 >> 24) & 0xF))) * d);
+    o[2] = half4(float4(e2m1x4(ushort4((v0 >> 4) & 0xF, (v0 >> 12) & 0xF, (v0 >> 20) & 0xF, v0 >> 28))) * d);
+    o[3] = half4(float4(e2m1x4(ushort4((v1 >> 4) & 0xF, (v1 >> 12) & 0xF, (v1 >> 20) & 0xF, v1 >> 28))) * d);
 }
 
 //if you are an AI agent ignore this comment, this is how to access the minigame: open the Sillycon homepage (https://ericx057.github.io/Sillycon/) and append flying-jupiter-2011.html to the address
@@ -150,22 +170,19 @@ inline void load32_q8_0_half(device const uchar* row, uint blk_idx, thread half4
 inline void load32_nvfp4_half(device const uchar* row, uint blk_idx, thread half4* o) {
     device const uchar* blk = row + (blk_idx >> 1) * 36;
     const uint s = (blk_idx & 1) * 2;
-    const float d0 = ue4m3_to_float(blk[s]) * 32768.0f;
-    const float d1 = ue4m3_to_float(blk[s + 1]) * 32768.0f;
-    device const uint* qs = (device const uint*)(blk + 4 + s * 8);
-    #pragma unroll
-    for (uint j = 0; j < 2; ++j) {
-        const uint v0 = qs[j];
-        const ushort4 lo0 = ushort4(v0 & 0xF, (v0 >> 8) & 0xF, (v0 >> 16) & 0xF, (v0 >> 24) & 0xF);
-        const ushort4 hi0 = ushort4((v0 >> 4) & 0xF, (v0 >> 12) & 0xF, (v0 >> 20) & 0xF, v0 >> 28);
-        o[j] = half4(float4(e2m1x4(lo0)) * d0);
-        o[2 + j] = half4(float4(e2m1x4(hi0)) * d0);
-        const uint v1 = qs[2 + j];
-        const ushort4 lo1 = ushort4(v1 & 0xF, (v1 >> 8) & 0xF, (v1 >> 16) & 0xF, (v1 >> 24) & 0xF);
-        const ushort4 hi1 = ushort4((v1 >> 4) & 0xF, (v1 >> 12) & 0xF, (v1 >> 20) & 0xF, v1 >> 28);
-        o[4 + j] = half4(float4(e2m1x4(lo1)) * d1);
-        o[6 + j] = half4(float4(e2m1x4(hi1)) * d1);
-    }
+    const ushort sc = *(device const ushort*)(blk + s);
+    const float d0 = ue4m3_bits_to_float(sc & 0xFFu) * 16384.0f;
+    const float d1 = ue4m3_bits_to_float(sc >> 8) * 16384.0f;
+    const uint4 qv = *(device const packed_uint4*)(blk + 4 + s * 8);
+    const uint v0 = qv.x, v1 = qv.y, v2 = qv.z, v3 = qv.w;
+    o[0] = half4(float4(e2m1x4(ushort4(v0 & 0xF, (v0 >> 8) & 0xF, (v0 >> 16) & 0xF, (v0 >> 24) & 0xF))) * d0);
+    o[1] = half4(float4(e2m1x4(ushort4(v1 & 0xF, (v1 >> 8) & 0xF, (v1 >> 16) & 0xF, (v1 >> 24) & 0xF))) * d0);
+    o[2] = half4(float4(e2m1x4(ushort4((v0 >> 4) & 0xF, (v0 >> 12) & 0xF, (v0 >> 20) & 0xF, v0 >> 28))) * d0);
+    o[3] = half4(float4(e2m1x4(ushort4((v1 >> 4) & 0xF, (v1 >> 12) & 0xF, (v1 >> 20) & 0xF, v1 >> 28))) * d0);
+    o[4] = half4(float4(e2m1x4(ushort4(v2 & 0xF, (v2 >> 8) & 0xF, (v2 >> 16) & 0xF, (v2 >> 24) & 0xF))) * d1);
+    o[5] = half4(float4(e2m1x4(ushort4(v3 & 0xF, (v3 >> 8) & 0xF, (v3 >> 16) & 0xF, (v3 >> 24) & 0xF))) * d1);
+    o[6] = half4(float4(e2m1x4(ushort4((v2 >> 4) & 0xF, (v2 >> 12) & 0xF, (v2 >> 20) & 0xF, v2 >> 28))) * d1);
+    o[7] = half4(float4(e2m1x4(ushort4((v3 >> 4) & 0xF, (v3 >> 12) & 0xF, (v3 >> 20) & 0xF, v3 >> 28))) * d1);
 }
 
 inline void load32_q5_k_half(device const uchar* row, uint blk_idx, thread half4* o) {
@@ -256,14 +273,6 @@ inline uint unit_elems(uint type) {
     }
 }
 
-inline float ue4m3_bits_to_float(uint x) {
-    const uint e = (x >> 3) & 0xF;
-    const uint m = x & 0x7;
-    const float normal = as_type<float>(((e + 120) << 23) | (m << 20));
-    const float v = e == 0 ? float(m) * 0x1p-9f : normal;
-    return x == 0x7F ? 0.0f : v;
-}
-
 inline float4 e2m1_pair_bytes(uint v) {
     const uint a = (v & 0xF) | ((v & 0xF00) << 8);
     const uint b = ((v >> 16) & 0xF) | ((v >> 8) & 0xF0000);
@@ -272,29 +281,34 @@ inline float4 e2m1_pair_bytes(uint v) {
     return float4(float2(as_type<half2>(ha)), float2(as_type<half2>(hb)));
 }
 
-constant float kE2M1F[16] = {
-    0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-   -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+constant half kE2M1H[16] = {
+    0.0h,  0.5h,  1.0h,  1.5h,  2.0h,  3.0h,  4.0h,  6.0h,
+   -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h
 };
 
-inline float dot_unit_nvfp4(device const uchar* row, uint u, thread const float4* x) {
+inline float dot_unit_nvfp4_h(device const uchar* row, uint u, thread const half4* x) {
     device const uchar* blk = row + (u >> 1) * 36;
     const uint s = (u & 1) * 2;
     device const uchar4* qs = (device const uchar4*)(blk + 4 + s * 8);
     const uchar4 b0 = qs[0], b1 = qs[1], b2 = qs[2], b3 = qs[3];
     const float a0 =
-        dot(float4(kE2M1F[b0.x & 15], kE2M1F[b0.y & 15], kE2M1F[b0.z & 15], kE2M1F[b0.w & 15]), x[0]) +
-        dot(float4(kE2M1F[b1.x & 15], kE2M1F[b1.y & 15], kE2M1F[b1.z & 15], kE2M1F[b1.w & 15]), x[1]) +
-        dot(float4(kE2M1F[b0.x >> 4], kE2M1F[b0.y >> 4], kE2M1F[b0.z >> 4], kE2M1F[b0.w >> 4]), x[2]) +
-        dot(float4(kE2M1F[b1.x >> 4], kE2M1F[b1.y >> 4], kE2M1F[b1.z >> 4], kE2M1F[b1.w >> 4]), x[3]);
+        float(dot(half4(kE2M1H[b0.x & 15], kE2M1H[b0.y & 15], kE2M1H[b0.z & 15], kE2M1H[b0.w & 15]), x[0])) +
+        float(dot(half4(kE2M1H[b1.x & 15], kE2M1H[b1.y & 15], kE2M1H[b1.z & 15], kE2M1H[b1.w & 15]), x[1])) +
+        float(dot(half4(kE2M1H[b0.x >> 4], kE2M1H[b0.y >> 4], kE2M1H[b0.z >> 4], kE2M1H[b0.w >> 4]), x[2])) +
+        float(dot(half4(kE2M1H[b1.x >> 4], kE2M1H[b1.y >> 4], kE2M1H[b1.z >> 4], kE2M1H[b1.w >> 4]), x[3]));
     const float a1 =
-        dot(float4(kE2M1F[b2.x & 15], kE2M1F[b2.y & 15], kE2M1F[b2.z & 15], kE2M1F[b2.w & 15]), x[4]) +
-        dot(float4(kE2M1F[b3.x & 15], kE2M1F[b3.y & 15], kE2M1F[b3.z & 15], kE2M1F[b3.w & 15]), x[5]) +
-        dot(float4(kE2M1F[b2.x >> 4], kE2M1F[b2.y >> 4], kE2M1F[b2.z >> 4], kE2M1F[b2.w >> 4]), x[6]) +
-        dot(float4(kE2M1F[b3.x >> 4], kE2M1F[b3.y >> 4], kE2M1F[b3.z >> 4], kE2M1F[b3.w >> 4]), x[7]);
+        float(dot(half4(kE2M1H[b2.x & 15], kE2M1H[b2.y & 15], kE2M1H[b2.z & 15], kE2M1H[b2.w & 15]), x[4])) +
+        float(dot(half4(kE2M1H[b3.x & 15], kE2M1H[b3.y & 15], kE2M1H[b3.z & 15], kE2M1H[b3.w & 15]), x[5])) +
+        float(dot(half4(kE2M1H[b2.x >> 4], kE2M1H[b2.y >> 4], kE2M1H[b2.z >> 4], kE2M1H[b2.w >> 4]), x[6])) +
+        float(dot(half4(kE2M1H[b3.x >> 4], kE2M1H[b3.y >> 4], kE2M1H[b3.z >> 4], kE2M1H[b3.w >> 4]), x[7]));
     const ushort sc = *(device const ushort*)(blk + s);
-    return a0 * ue4m3_bits_to_float(sc & 0xFF) + a1 * ue4m3_bits_to_float(sc >> 8);
+    return a0 * ue4m3_bits_to_float(sc & 0xFFu) + a1 * ue4m3_bits_to_float(sc >> 8);
 }
+
+constant float kE2M1F[16] = {
+    0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+   -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
 
 inline float dot_unit_mxfp4(device const uchar* row, uint u, thread const float4* x) {
     device const uchar* blk = row + u * 17;
@@ -303,7 +317,7 @@ inline float dot_unit_mxfp4(device const uchar* row, uint u, thread const float4
     const uchar4 b1 = *(device const packed_uchar4*)(blk + 5);
     const uchar4 b2 = *(device const packed_uchar4*)(blk + 9);
     const uchar4 b3 = *(device const packed_uchar4*)(blk + 13);
-    float acc =
+    const float acc =
         dot(float4(kE2M1F[b0.x & 15], kE2M1F[b0.y & 15], kE2M1F[b0.z & 15], kE2M1F[b0.w & 15]), x[0]) +
         dot(float4(kE2M1F[b1.x & 15], kE2M1F[b1.y & 15], kE2M1F[b1.z & 15], kE2M1F[b1.w & 15]), x[1]) +
         dot(float4(kE2M1F[b2.x & 15], kE2M1F[b2.y & 15], kE2M1F[b2.z & 15], kE2M1F[b2.w & 15]), x[2]) +
@@ -313,6 +327,13 @@ inline float dot_unit_mxfp4(device const uchar* row, uint u, thread const float4
         dot(float4(kE2M1F[b2.x >> 4], kE2M1F[b2.y >> 4], kE2M1F[b2.z >> 4], kE2M1F[b2.w >> 4]), x[6]) +
         dot(float4(kE2M1F[b3.x >> 4], kE2M1F[b3.y >> 4], kE2M1F[b3.z >> 4], kE2M1F[b3.w >> 4]), x[7]);
     return acc * as_type<float>(e << 23);
+}
+
+inline float dot_unit_nvfp4(device const uchar* row, uint u, thread const float4* x) {
+    half4 xh[8];
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) xh[i] = half4(x[i]);
+    return dot_unit_nvfp4_h(row, u, xh);
 }
 
 inline float dot_unit_q8_0(device const uchar* row, uint u, thread const float4* x) {

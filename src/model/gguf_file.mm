@@ -148,7 +148,14 @@ GgufFile::~GgufFile() {
     if (map_) munmap(map_, size_);
 }
 
-Result<std::unique_ptr<GgufFile>> GgufFile::open(const std::string& path) {
+void GgufFile::release_metadata() {
+    kv_.clear();
+    std::unordered_map<std::string, GgufValue>().swap(kv_);
+    tensors_.clear();
+    std::unordered_map<std::string, GgufTensor>().swap(tensors_);
+}
+
+Result<std::unique_ptr<GgufFile>> GgufFile::open(const std::string& path, bool load_tokenizer_arrays) {
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) return err("cannot open " + path);
     struct stat st {};
@@ -178,8 +185,20 @@ Result<std::unique_ptr<GgufFile>> GgufFile::open(const std::string& path) {
         if (!key) return key.error();
         auto t = c.read<uint32_t>();
         if (!t) return t.error();
-        const bool keep_str_arr =
-            key.value() == "tokenizer.ggml.tokens" || key.value() == "tokenizer.ggml.merges";
+        const bool keep_str_arr = load_tokenizer_arrays &&
+            (key.value() == "tokenizer.ggml.tokens" || key.value() == "tokenizer.ggml.merges");
+        if (!load_tokenizer_arrays && key.value() == "tokenizer.ggml.token_type" && t.value() == 9) {
+            auto et = c.read<uint32_t>();
+            auto n = c.read<uint64_t>();
+            if (!et || !n) return err("GGUF truncated array header");
+            static const uint8_t kElemSizes[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+            if (et.value() < 13 && kElemSizes[et.value()] > 0) {
+                auto sk = c.skip(n.value() * kElemSizes[et.value()]);
+                if (!sk) return sk.error();
+                continue;
+            }
+            return err("GGUF unsupported token_type array");
+        }
         auto v = read_value(c, t.value(), keep_str_arr);
         if (!v) return v.error();
         f->kv_[key.value()] = std::move(v.value());

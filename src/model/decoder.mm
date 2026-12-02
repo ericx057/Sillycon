@@ -362,7 +362,7 @@ void DecoderRunner::Impl::encode_norm(GpuEncoder& e, gpu_ptr x, gpu_ptr y, gpu_p
     kargs::NormArgs n{};
     n.n = cfg.n_embd;
     n.eps = cfg.rms_eps;
-    n.d[n.n_desc++] = {x, y, w};
+    n.d[n.n_desc++] = {x, y, w, 0};
     const size_t len = offsetof(kargs::NormArgs, d) + sizeof(kargs::NormDesc);
     e.dispatch_raw(Kernel::RmsNorm, &n, len, {1}, {kNormThreads});
 }
@@ -481,7 +481,8 @@ void DecoderRunner::Impl::encode_layer_batch(GpuEncoder& e, uint32_t il, uint32_
     e.dispatch_raw(Kernel::HeadNorm, &hn, offsetof(kargs::HeadNormArgs, d) + hn.n_desc * sizeof(kargs::HeadNormDesc),
                    {c.n_head + 2 * c.n_head_kv, groups(T, kHeadTokPerGroup)}, {head_threads});
 
-    void* flash_pipeline = tq ? nullptr : lib->attn_prefill_pipeline(c.head_dim);
+    const bool flash_ok = !tq || (c.head_dim & (c.head_dim - 1)) == 0;
+    void* flash_pipeline = flash_ok ? lib->attn_prefill_pipeline(c.head_dim) : nullptr;
     const bool flash = flash_pipeline != nullptr;
     const uint32_t n_split = flash || T * c.n_head >= kMinAttnGroups
                                  ? 1
@@ -714,7 +715,7 @@ Result<std::unique_ptr<DecoderRunner>> DecoderRunner::create(const std::string& 
     auto r = std::unique_ptr<DecoderRunner>(new DecoderRunner());
     auto& m = *r->impl_;
     m.opts = opts;
-    auto f = GgufFile::open(path);
+    auto f = GgufFile::open(path, false);
     if (!f) return f.error();
     m.file = std::move(f.value());
     auto cfg = DecoderConfig::from_gguf(*m.file);
@@ -737,6 +738,7 @@ Result<std::unique_ptr<DecoderRunner>> DecoderRunner::create(const std::string& 
     m.weight_buffers = std::move(buffers.value());
     if (auto s = m.bind_all(); !s) return s.error();
     if (auto s = m.allocate_runtime(); !s) return s.error();
+    m.file->release_metadata();
     auto resident = m.weight_buffers;
     resident.push_back(m.pool);
     resident.push_back(m.kv);

@@ -621,6 +621,65 @@ TEST_CASE(attn_decode_gqa_tq4_and_rel_bias_matches_attn_decode) {
     }
 }
 
+TEST_CASE(attn_prefill_tq4_matches_decode_reference) {
+    for (uint32_t hd : {32u, 64u, 128u}) {
+        Gpu g;
+        std::mt19937 rng(300 + hd);
+        const uint32_t T = 70, n_head = 6, n_kv = 2, n_rel = 16, rel_extent = 48;
+        const auto q = random_floats(rng, size_t(T) * n_head * hd);
+        const auto rel_table = random_floats(rng, size_t(rel_extent) * n_rel);
+        const auto rel_coef = random_floats(rng, size_t(T) * n_head * n_rel);
+        const auto sink = random_floats(rng, size_t(T) * n_head);
+        const auto gate = random_floats(rng, size_t(T) * n_head * hd);
+        std::vector<uint8_t> kq(size_t(T) * n_kv * (hd / 2));
+        std::vector<uint8_t> vq(size_t(T) * n_kv * (hd / 2));
+        for (auto& b : kq) b = uint8_t(rng() & 0xFFu);
+        for (auto& b : vq) b = uint8_t(rng() & 0xFFu);
+        std::vector<__fp16> ks(size_t(T) * n_kv), vs(size_t(T) * n_kv);
+        for (size_t i = 0; i < ks.size(); ++i) {
+            ks[i] = __fp16(0.4f + float(rng() % 100) / 100.0f);
+            vs[i] = __fp16(0.4f + float(rng() % 100) / 100.0f);
+        }
+
+        id<MTLBuffer> qb = g.buffer(q), kb = g.buffer(kq), vb = g.buffer(vq);
+        id<MTLBuffer> ksb = g.buffer(ks), vsb = g.buffer(vs);
+        id<MTLBuffer> rtb = g.buffer(rel_table), rcb = g.buffer(rel_coef);
+        id<MTLBuffer> sb = g.buffer(sink), gb = g.buffer(gate);
+        id<MTLBuffer> part = g.buffer(std::vector<float>(size_t(T) * n_head * (hd + 4)));
+        id<MTLBuffer> out_flash = g.buffer(std::vector<float>(size_t(T) * n_head * hd));
+        id<MTLBuffer> out_ref = g.buffer(std::vector<float>(size_t(T) * n_head * hd));
+
+        const float scale = 1.0f / std::sqrt(float(hd));
+        void* fp = g.lib->attn_prefill_pipeline(hd);
+        REQUIRE(fp != nullptr);
+
+        kargs::AttnArgs at_fl{qb.gpuAddress, kb.gpuAddress, vb.gpuAddress, part.gpuAddress, rtb.gpuAddress,
+                              rcb.gpuAddress, n_head, n_kv, hd, 0, 0, 0, 1, n_rel, rel_extent, scale,
+                              ksb.gpuAddress, vsb.gpuAddress, kargs::KVQ_TQ4, 40, T, 0,
+                              sb.gpuAddress, gb.gpuAddress, out_flash.gpuAddress};
+        kargs::AttnArgs at_ref = at_fl;
+        at_ref.sink = 0;
+        at_ref.gate = 0;
+        at_ref.out = 0;
+        kargs::AttnReduceArgs ar{part.gpuAddress, sb.gpuAddress, gb.gpuAddress, out_ref.gpuAddress, hd, 1,
+                                 kargs::KVQ_TQ4, 0};
+
+        g.run([&](GpuEncoder& e) {
+            e.dispatch_pipeline(fp, &at_fl, sizeof(at_fl),
+                                {(T + kargs::kAttnPrefillBQ - 1) / kargs::kAttnPrefillBQ, n_head},
+                                {kargs::kAttnPrefillThreads}, true, KernelLibrary::attn_prefill_tg_bytes(hd));
+            e.dispatch(Kernel::AttnDecodeGqa, at_ref, {n_kv, 1, T}, {kargs::kAttnThreads});
+            e.dispatch(Kernel::AttnReduce, ar, {n_head * T}, {hd});
+        });
+
+        const float* fl = host(out_flash);
+        const float* rf = host(out_ref);
+        for (size_t i = 0; i < size_t(T) * n_head * hd; ++i) {
+            REQUIRE_NEAR(fl[i], rf[i], 3e-3);
+        }
+    }
+}
+
 TEST_CASE(moe_indirect_compact_grouped_gemm_bn32_and_bn64) {
     for (uint32_t bn : {kargs::kGemmBN32, kargs::kGemmBN}) {
         Gpu g;

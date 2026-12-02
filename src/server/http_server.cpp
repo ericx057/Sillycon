@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <limits>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sstream>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -286,7 +287,7 @@ HttpResponse LocalHttpServer::handle_chat_completions(const std::string& body) {
         all_tool_calls.push_back({tc.tool_name, tc.arguments_json});
     }
     if (req.is_inkling2) {
-        auto parsed_ink = parse_inkling2_output(text);
+        auto parsed_ink = parse_inkling2_output(req.inkling2_starts_in_text ? ("<|content_text|>" + text) : text);
         text = std::move(parsed_ink.content);
         reasoning = std::move(parsed_ink.reasoning);
         for (auto& tc : parsed_ink.tool_calls) all_tool_calls.push_back(std::move(tc));
@@ -388,7 +389,7 @@ void LocalHttpServer::handle_chat_completions_streaming(
     size_t emitted_tool_calls = 0;
 
     enum class InkSection { Header, Text, Thinking, Tool };
-    InkSection ink_section = InkSection::Header;
+    InkSection ink_section = req.inkling2_starts_in_text ? InkSection::Text : InkSection::Header;
     std::string ink_tool_buf;
     std::string ink_tool_tail;
     bool ink_tool_started = false;
@@ -747,6 +748,8 @@ Result<void> LocalHttpServer::start() {
         }
         int nosig = 1;
         ::setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+        int nodelay = 1;
+        ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
         timeval tv{};
         tv.tv_sec = 30;
         ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));

@@ -37,6 +37,7 @@ struct ParsedChatRequest {
     bool include_usage = false;
     bool tools_enabled = false;
     bool is_inkling2 = false;
+    bool inkling2_starts_in_text = false;
 };
 
 struct Inkling2ParsedOutput {
