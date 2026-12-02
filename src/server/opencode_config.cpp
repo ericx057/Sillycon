@@ -63,6 +63,7 @@ JsonValue build_provider_object(const OpenCodeConfigOptions& opts) {
     JsonValue::Object options;
     options["baseURL"] = "http://" + opts.host + ":" + std::to_string(opts.port) + "/v1";
     options["apiKey"] = "sillycon";
+    options["timeout"] = false;
 
     JsonValue::Object provider_entry;
     provider_entry["npm"] = "@ai-sdk/openai-compatible";

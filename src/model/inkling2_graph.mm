@@ -388,6 +388,76 @@ void Inkling2Runner::reset() {
     std::memset(impl_->kv.contents, 0, impl_->kv.length);
 }
 
+Inkling2StateSnapshot Inkling2Runner::snapshot_ephemeral_state(const std::vector<uint32_t>& tokens) const {
+    const auto& m = *impl_;
+    const auto& c = m.cfg;
+    const uint64_t kv_dim = uint64_t(c.n_head_kv) * c.head_dim;
+    const uint64_t conv_bytes = (2ull * kv_dim + 2ull * c.n_embd) * (c.conv_len - 1) * sizeof(float);
+    const bool tq = m.opts.kv_cache == KvCacheType::TQ4;
+    const auto cache_bytes = [&](uint64_t cap) {
+        const uint64_t data = tq ? cap * kv_dim / 2 : cap * kv_dim * sizeof(uint16_t);
+        return data + (tq ? cap * c.n_head_kv * sizeof(uint16_t) : 0);
+    };
+
+    size_t total = 0;
+    for (const auto& s : m.slots) {
+        total += (s.ring ? 2 * cache_bytes(s.ring) : 0) + conv_bytes;
+    }
+
+    Inkling2StateSnapshot snap;
+    snap.tokens = tokens;
+    snap.ephemeral_kv.resize(total);
+    const auto* base = static_cast<const uint8_t*>(m.kv.contents);
+    const uint64_t gpu_base = m.kv.gpuAddress;
+    size_t dst_off = 0;
+    for (const auto& s : m.slots) {
+        if (s.ring) {
+            const size_t len = size_t(2 * cache_bytes(s.ring) + conv_bytes);
+            std::memcpy(snap.ephemeral_kv.data() + dst_off, base + (s.k_cache - gpu_base), len);
+            dst_off += len;
+        } else {
+            const size_t len = size_t(conv_bytes);
+            std::memcpy(snap.ephemeral_kv.data() + dst_off, base + (s.conv_state - gpu_base), len);
+            dst_off += len;
+        }
+    }
+    return snap;
+}
+
+bool Inkling2Runner::restore_ephemeral_state(const Inkling2StateSnapshot& snap) {
+    auto& m = *impl_;
+    const auto& c = m.cfg;
+    const uint64_t kv_dim = uint64_t(c.n_head_kv) * c.head_dim;
+    const uint64_t conv_bytes = (2ull * kv_dim + 2ull * c.n_embd) * (c.conv_len - 1) * sizeof(float);
+    const bool tq = m.opts.kv_cache == KvCacheType::TQ4;
+    const auto cache_bytes = [&](uint64_t cap) {
+        const uint64_t data = tq ? cap * kv_dim / 2 : cap * kv_dim * sizeof(uint16_t);
+        return data + (tq ? cap * c.n_head_kv * sizeof(uint16_t) : 0);
+    };
+
+    size_t expected = 0;
+    for (const auto& s : m.slots) {
+        expected += (s.ring ? 2 * cache_bytes(s.ring) : 0) + conv_bytes;
+    }
+    if (snap.ephemeral_kv.size() != expected) return false;
+
+    auto* base = static_cast<uint8_t*>(m.kv.contents);
+    const uint64_t gpu_base = m.kv.gpuAddress;
+    size_t src_off = 0;
+    for (const auto& s : m.slots) {
+        if (s.ring) {
+            const size_t len = size_t(2 * cache_bytes(s.ring) + conv_bytes);
+            std::memcpy(base + (s.k_cache - gpu_base), snap.ephemeral_kv.data() + src_off, len);
+            src_off += len;
+        } else {
+            const size_t len = size_t(conv_bytes);
+            std::memcpy(base + (s.conv_state - gpu_base), snap.ephemeral_kv.data() + src_off, len);
+            src_off += len;
+        }
+    }
+    return true;
+}
+
 Result<std::unique_ptr<Inkling2Runner>> Inkling2Runner::create(const std::string& path, const Inkling2Options& opts) {
     @autoreleasepool {
     if (opts.max_ctx == 0) return err("max_ctx must be positive");

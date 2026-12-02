@@ -76,6 +76,11 @@ struct Inkling2StepTiming {
     double wall_ms = 0;
 };
 
+struct Inkling2StateSnapshot {
+    std::vector<uint32_t> tokens;
+    std::vector<uint8_t> ephemeral_kv;
+};
+
 class Inkling2Runner {
 public:
     ~Inkling2Runner();
@@ -87,6 +92,8 @@ public:
     Result<uint32_t> step(uint32_t token, uint32_t pos, std::vector<float>* logits = nullptr);
     Result<uint32_t> prefill(const std::vector<uint32_t>& tokens, uint32_t pos, std::vector<float>* logits = nullptr);
     void reset();
+    [[nodiscard]] Inkling2StateSnapshot snapshot_ephemeral_state(const std::vector<uint32_t>& tokens) const;
+    bool restore_ephemeral_state(const Inkling2StateSnapshot& snapshot);
 
     [[nodiscard]] const Inkling2Config& config() const;
     [[nodiscard]] const Inkling2StepTiming& last_timing() const;

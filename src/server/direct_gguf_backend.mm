@@ -22,8 +22,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <mutex>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 namespace sillycon {
@@ -65,6 +67,13 @@ Tokenizer build_gguf_tokenizer(const GgufFile& f, uint32_t vocab_fallback, std::
         std::move(tokens_res.value()), merges, token_types, bos, eos, unk);
 }
 
+size_t common_prefix_len(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return i;
+}
+
 template <class Runner>
 Result<GenerationResult> run_generation(
     Runner& runner,
@@ -75,6 +84,8 @@ Result<GenerationResult> run_generation(
     uint64_t req_id,
     const std::string& prompt,
     const SamplingParams& params,
+    std::vector<uint32_t>& cached_tokens,
+    Inkling2StateSnapshot* prefill_snap,
     const std::function<void(const std::string& piece)>& on_stream) {
     auto prompt_tokens = tokenizer.encode(prompt, add_bos);
     if (prompt_tokens.empty()) prompt_tokens.push_back(tokenizer.bos_id());
@@ -93,24 +104,65 @@ Result<GenerationResult> run_generation(
         return false;
     };
 
-    runner.reset();
+    size_t reuse = 0;
+    if constexpr (std::is_same_v<Runner, Inkling2Runner>) {
+        const size_t live_common = common_prefix_len(cached_tokens, prompt_tokens);
+        if (!cached_tokens.empty() && live_common == cached_tokens.size() && live_common < prompt_tokens.size()) {
+            reuse = live_common;
+        } else if (prefill_snap && !prefill_snap->tokens.empty()) {
+            const size_t snap_common = common_prefix_len(prefill_snap->tokens, prompt_tokens);
+            if (snap_common == prefill_snap->tokens.size() && snap_common < prompt_tokens.size() &&
+                runner.restore_ephemeral_state(*prefill_snap)) {
+                reuse = snap_common;
+            }
+        }
+        if (reuse == 0) {
+            runner.reset();
+            cached_tokens.clear();
+            if (prefill_snap) {
+                prefill_snap->tokens.clear();
+                prefill_snap->ephemeral_kv.clear();
+            }
+        }
+    } else {
+        const size_t live_common = common_prefix_len(cached_tokens, prompt_tokens);
+        reuse = std::min(live_common, prompt_tokens.size() - 1);
+        if (reuse == 0) {
+            runner.reset();
+            cached_tokens.clear();
+        }
+    }
 
     GenerationResult result;
     result.request_id = req_id;
     result.telemetry.prompt_tokens = prompt_tokens.size();
+    if (reuse > 0) result.telemetry.prefix_cache_hits = 1;
 
     const bool sample_logits = params.temperature > 1e-5f;
     std::vector<float> logits;
     std::vector<float>* lp = sample_logits ? &logits : nullptr;
     std::mt19937_64 rng(params.seed);
 
+    std::vector<uint32_t> delta_tokens(prompt_tokens.begin() + static_cast<std::ptrdiff_t>(reuse), prompt_tokens.end());
+
     auto t_pre0 = std::chrono::steady_clock::now();
-    auto pre_res = runner.prefill(prompt_tokens, 0, lp);
-    if (!pre_res) return pre_res.error();
+    auto pre_res = runner.prefill(delta_tokens, static_cast<uint32_t>(reuse), lp);
+    if (!pre_res) {
+        runner.reset();
+        cached_tokens.clear();
+        return pre_res.error();
+    }
     auto t_pre1 = std::chrono::steady_clock::now();
     result.telemetry.prefill_ms =
         std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
     result.telemetry.gpu_ms += runner.last_timing().gpu_ms;
+
+    cached_tokens = prompt_tokens;
+    if constexpr (std::is_same_v<Runner, Inkling2Runner>) {
+        if (prefill_snap) {
+            *prefill_snap = runner.snapshot_ephemeral_state(prompt_tokens);
+        }
+    }
 
     uint32_t next_tok = sample_logits
         ? SpeculativeDecoder::sample_from_logits(logits, params, rng)
@@ -139,7 +191,12 @@ Result<GenerationResult> run_generation(
         }
 
         auto step_res = runner.step(next_tok, pos++, lp);
-        if (!step_res) return step_res.error();
+        if (!step_res) {
+            runner.reset();
+            cached_tokens.clear();
+            return step_res.error();
+        }
+        cached_tokens.push_back(next_tok);
         result.telemetry.gpu_ms += runner.last_timing().gpu_ms;
         next_tok = sample_logits
             ? SpeculativeDecoder::sample_from_logits(logits, params, rng)
@@ -148,6 +205,14 @@ Result<GenerationResult> run_generation(
     auto t_dec1 = std::chrono::steady_clock::now();
     result.telemetry.decode_ms =
         std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+    std::fprintf(stderr,
+                 "[sillycon] req=%llu prompt=%zu (cached=%zu, prefill=%.0fms) gen=%llu (%.1f tok/s)\n",
+                 static_cast<unsigned long long>(req_id),
+                 prompt_tokens.size(),
+                 reuse,
+                 result.telemetry.prefill_ms,
+                 static_cast<unsigned long long>(result.telemetry.generated_tokens),
+                 result.telemetry.decode_tps());
     return result;
 }
 
@@ -157,6 +222,8 @@ struct DirectGgufBackend::Impl {
     std::unique_ptr<Inkling2Runner> inkling2;
     std::unique_ptr<DecoderRunner> decoder;
     std::vector<uint32_t> stop_ids;
+    std::vector<uint32_t> cached_tokens;
+    Inkling2StateSnapshot prefill_snap;
     bool add_bos = true;
     uint64_t next_req_id = 1;
     TelemetrySnapshot cumulative;
@@ -264,13 +331,16 @@ Result<GenerationResult> DirectGgufBackend::generate(
     uint64_t req_id = impl_->next_req_id++;
 
     Result<GenerationResult> res = impl_->inkling2
-        ? run_generation(*impl_->inkling2, tokenizer_, impl_->stop_ids, impl_->add_bos, max_ctx_, req_id, prompt, params, on_stream)
-        : run_generation(*impl_->decoder, tokenizer_, impl_->stop_ids, impl_->add_bos, max_ctx_, req_id, prompt, params, on_stream);
+        ? run_generation(*impl_->inkling2, tokenizer_, impl_->stop_ids, impl_->add_bos, max_ctx_, req_id, prompt, params,
+                         impl_->cached_tokens, &impl_->prefill_snap, on_stream)
+        : run_generation(*impl_->decoder, tokenizer_, impl_->stop_ids, impl_->add_bos, max_ctx_, req_id, prompt, params,
+                         impl_->cached_tokens, nullptr, on_stream);
 
     if (res) {
         const auto& t = res.value().telemetry;
         impl_->cumulative.prompt_tokens += t.prompt_tokens;
         impl_->cumulative.generated_tokens += t.generated_tokens;
+        impl_->cumulative.prefix_cache_hits += t.prefix_cache_hits;
         impl_->cumulative.prefill_ms += t.prefill_ms;
         impl_->cumulative.decode_ms += t.decode_ms;
         impl_->cumulative.gpu_ms += t.gpu_ms;
