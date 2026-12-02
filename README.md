@@ -11,14 +11,14 @@ Sillycon is written in C++20 and Objective-C++ with zero third-party C++ depende
 **Requirements**: Apple Silicon Mac (M1+), macOS 15+, Xcode 16+ (or Command Line Tools), CMake 3.22+.
 
 ```bash
-# Check prerequisites, build in Release mode, and run all tests
+# Check prerequisites, build in Release mode, run all tests, and install `sillycon` globally
 ./setup.sh
 
-# Verify device detection
-./build/sillycon info
+# Verify device detection from anywhere
+sillycon info
 ```
 
-Options: `./setup.sh --debug` (Debug build), `./setup.sh --no-test` (skip tests).
+Options: `./setup.sh --debug` (Debug build), `./setup.sh --no-test` (skip tests), `./setup.sh --no-install` (skip global install), `./setup.sh --bin-dir <dir>` (custom install directory), `./setup.sh --uninstall` (remove global command).
 
 <details>
 <summary>Manual CMake build</summary>
@@ -27,6 +27,7 @@ Options: `./setup.sh --debug` (Debug build), `./setup.sh --no-test` (skip tests)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
+./setup.sh --install-only
 ```
 
 </details>
@@ -126,35 +127,35 @@ Reproduce with `bench/run.sh`; compare logits with `bench/compare_logits.py` (re
 
 ```bash
 # Run a GGUF model (prints prefill_tps, decode_tps, decode_gpu_tps, and pool stats)
-./build/sillycon run --model model.gguf --tokens "1 2 3" --gen 128
+sillycon run --model model.gguf --tokens "1 2 3" --gen 128
 
 # Use 4-bit TurboQuant KV cache and best-fit activation placement
-./build/sillycon run --model model.gguf --tokens "1 2 3" --gen 128 --kv tq4 --best-fit
+sillycon run --model model.gguf --tokens "1 2 3" --gen 128 --kv tq4 --best-fit
 
 # Dump step logits for reference comparison
-./build/sillycon run --model model.gguf --tokens "1 2 3" --gen 32 --logits-out logits.bin
+sillycon run --model model.gguf --tokens "1 2 3" --gen 32 --logits-out logits.bin
 ```
 
 ### Engine Runner & Server
 
 ```bash
 # Inspect Metal device and optional model metadata
-./build/sillycon info --model model.gguf
+sillycon info --model model.gguf
 
 # Generate text from a model directory or GGUF
-./build/sillycon generate --model /path/to/model --prompt "Hello" --max-tokens 128
+sillycon generate --model /path/to/model --prompt "Hello" --max-tokens 128
 
 # Start local OpenAI-compatible HTTP server
-./build/sillycon serve --model /path/to/model --host 127.0.0.1 --port 8080
+sillycon serve --model /path/to/model --host 127.0.0.1 --port 8080
 
 # Run a model benchmark
-./build/sillycon bench --model /path/to/model --prompt-len 64 --gen-len 64
+sillycon bench --model /path/to/model --prompt-len 64 --gen-len 64
 
 # Calibrate a residual-stream tool probe
-./build/sillycon calibrate-tools --model /path/to/model --tools tools.json --out probe.safetensors
+sillycon calibrate-tools --model /path/to/model --tools tools.json --out probe.safetensors
 
 # Print version
-./build/sillycon --version
+sillycon --version
 ```
 
 ### Plugging Directly into OpenCode
@@ -165,10 +166,10 @@ Start the server with `--opencode` (writes/merges `./opencode.json`) or `--openc
 
 ```bash
 # Start Sillycon and configure OpenCode automatically
-./build/sillycon serve --model /path/to/model.gguf --opencode
+sillycon serve --model /path/to/model.gguf --opencode
 
 # Or configure OpenCode globally and increase context window
-./build/sillycon serve --model /path/to/model.gguf --ctx 16384 --kv-fp8 --opencode-global
+sillycon serve --model /path/to/model.gguf --ctx 16384 --kv-fp8 --opencode-global
 ```
 
 Then run OpenCode in another terminal:
@@ -181,10 +182,10 @@ You can also generate or merge `opencode.json` without starting the server:
 
 ```bash
 # Print config to stdout
-./build/sillycon opencode-config --model /path/to/model.gguf --port 8080
+sillycon opencode-config --model /path/to/model.gguf --port 8080
 
 # Write/merge directly into ~/.config/opencode/opencode.json
-./build/sillycon opencode-config --model /path/to/model.gguf --global
+sillycon opencode-config --model /path/to/model.gguf --global
 ```
 
 <details>

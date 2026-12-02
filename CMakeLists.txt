@@ -107,6 +107,7 @@ target_link_libraries(sillycon_core PUBLIC
 
 add_executable(sillycon src/cli/main.cpp src/cli/run_cmd.cpp)
 target_link_libraries(sillycon PRIVATE sillycon_core)
+install(TARGETS sillycon RUNTIME DESTINATION bin)
 
 enable_testing()
 
