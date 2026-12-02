@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -72,7 +73,7 @@ private:
     size_t active_slots_ = 0;
     size_t peak_slots_ = 0;
     uint32_t first_nonfull_slab_ = 0;
-    std::vector<Slab> slabs_;
+    std::deque<Slab> slabs_;
     mutable std::mutex mu_;
 };
 

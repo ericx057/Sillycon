@@ -19,16 +19,21 @@ using namespace sillycon;
 
 namespace {
 
+#ifndef SILLYCON_VERSION
+#define SILLYCON_VERSION "0.1.0"
+#endif
+
 void print_usage() {
     std::cout
-        << "sillycon - Apple Silicon Metal Inference Engine\n"
+        << "sillycon " << SILLYCON_VERSION << " - Apple Silicon Metal Inference Engine\n"
         << "Commands:\n"
         << "  info [--model <dir>]\n"
         << "  generate --model <dir> --prompt <text> [--draft-model <dir>] [--max-tokens N] [--kv-fp8] [--no-spec]\n"
         << "  bench [--model <dir>] [--quant fp4|fp8|fp16|q4] [--layers N] [--hidden N] [--prompt-len N] [--gen-len N] [--batch N] [--kv-fp8]\n"
         << "  serve --model <dir> [--host 127.0.0.1] [--port 8080] [--kv-fp8]\n"
         << "  run --model <file.gguf> --tokens \"<ids>\" [--gen N] [--ctx N] [--best-fit] [--kv f16|tq4] [--serial-prefill] [--prefill-reps <n>] [--logits-out <file>]\n"
-        << "  calibrate-tools --model <dir> --tools <tools.json> --out <probe.safetensors>\n";
+        << "  calibrate-tools --model <dir> --tools <tools.json> --out <probe.safetensors>\n"
+        << "  --version\n";
 }
 
 QuantMode parse_quant_arg(const std::string& s) {
@@ -85,6 +90,16 @@ int cmd_bench(const std::string& model_dir,
               bool enable_spec) {
     std::string target_dir = model_dir;
     bool cleanup = false;
+    struct TempCleanup {
+        std::string& path;
+        bool& active;
+        ~TempCleanup() {
+            if (active && !path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(path, ec);
+            }
+        }
+    } temp_cleanup{target_dir, cleanup};
     if (target_dir.empty()) {
         target_dir = (std::filesystem::temp_directory_path() / ("sillycon_bench_" + std::string(quant_mode_name(synth_quant)))).string();
         cleanup = true;
@@ -198,10 +213,6 @@ int cmd_bench(const std::string& model_dir,
                   << " | Prefix Hits: " << engine.telemetry().prefix_cache_hits << "\n";
     }
 
-    if (cleanup) {
-        std::error_code ec;
-        std::filesystem::remove_all(target_dir, ec);
-    }
     return 0;
 }
 
@@ -214,6 +225,14 @@ int main(int argc, char** argv) {
     }
 
     std::string cmd = argv[1];
+    if (cmd == "--version" || cmd == "-v" || cmd == "version") {
+        std::cout << "sillycon " << SILLYCON_VERSION << "\n";
+        return 0;
+    }
+    if (cmd == "--help" || cmd == "-h" || cmd == "help") {
+        print_usage();
+        return 0;
+    }
     std::string model_dir, draft_dir, prompt, host = "127.0.0.1", tools_path, out_path, quant_str = "fp4";
     uint16_t port = 8080;
     uint32_t max_tokens = 64, layers = 8, hidden = 1024, prompt_len = 64, batch_size = 1;

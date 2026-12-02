@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -66,9 +67,9 @@ int run_model(const RunOptions& o) {
         return 1;
     }
 
-    FILE* logit_file = nullptr;
+    std::unique_ptr<FILE, decltype(&std::fclose)> logit_file(nullptr, &std::fclose);
     if (!o.logits_out.empty()) {
-        logit_file = std::fopen(o.logits_out.c_str(), "wb");
+        logit_file.reset(std::fopen(o.logits_out.c_str(), "wb"));
         if (!logit_file) {
             std::cerr << "Error: cannot open " << o.logits_out << "\n";
             return 1;
@@ -108,7 +109,7 @@ int run_model(const RunOptions& o) {
         next = s.value();
         prefill_ms += r.last_timing().wall_ms;
     }
-    if (logit_file) std::fwrite(logits.data(), sizeof(float), logits.size(), logit_file);
+    if (logit_file) std::fwrite(logits.data(), sizeof(float), logits.size(), logit_file.get());
 
     std::vector<uint32_t> out{next};
     double decode_ms = 0, decode_gpu_ms = 0;
@@ -119,13 +120,13 @@ int run_model(const RunOptions& o) {
             std::cerr << "Error: " << s.error().message << "\n";
             return 1;
         }
-        if (logit_file) std::fwrite(logits.data(), sizeof(float), logits.size(), logit_file);
+        if (logit_file) std::fwrite(logits.data(), sizeof(float), logits.size(), logit_file.get());
         decode_ms += r.last_timing().wall_ms;
         decode_gpu_ms += r.last_timing().gpu_ms;
         next = s.value();
         out.push_back(next);
     }
-    if (logit_file) std::fclose(logit_file);
+    logit_file.reset();
 
     for (uint32_t t : out) std::cout << t << " ";
     std::cout << "\n";

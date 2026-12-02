@@ -93,6 +93,16 @@ struct Inkling2Runner::Impl {
     std::vector<Inkling2Slot> slots;
     Inkling2StepTiming timing;
 
+    ~Impl() {
+        if (residency) {
+            if (queue) [queue removeResidencySet:residency];
+            [residency endResidency];
+            [residency removeAllAllocations];
+            [residency commit];
+            residency = nil;
+        }
+    }
+
     Result<void> map_weights();
     Result<TensorRef> bind(const std::string& name, std::initializer_list<uint32_t> allowed_types, bool required = true);
     Result<void> bind_all();

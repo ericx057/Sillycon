@@ -52,6 +52,7 @@ private:
     uint64_t purge_grace_epochs_;
     uint64_t epoch_ = 0;
     RingBuffer<PendingSlot> pending_;
+    std::vector<PendingSlot> overflow_;
     GcStats stats_;
     mutable std::mutex mu_;
 };

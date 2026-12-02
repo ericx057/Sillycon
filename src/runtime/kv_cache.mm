@@ -112,8 +112,25 @@ Result<uint32_t> PagedKVCache::match_prefix_and_allocate(uint64_t seq_id,
     }
     seq.seq_len = matched_tokens;
     auto cap = ensure_capacity(seq_id, static_cast<uint32_t>(prompt_tokens.size()), epoch);
-    if (!cap) return cap.error();
+    if (!cap) {
+        release_sequence(seq_id, 0);
+        return cap.error();
+    }
     return matched_tokens;
+}
+
+bool PagedKVCache::evict_idle_prefix_slot(uint64_t epoch) {
+    for (auto it = slot_to_prefix_hash_.begin(); it != slot_to_prefix_hash_.end(); ++it) {
+        uint32_t slot = it->first;
+        if (slot < slot_refcounts_.size() && slot_refcounts_[slot] == 1) {
+            prefix_hash_to_slot_.erase(it->second);
+            slot_to_prefix_hash_.erase(it);
+            slot_refcounts_[slot] = 0;
+            slot_alloc_->free_slot(slot, epoch);
+            return true;
+        }
+    }
+    return false;
 }
 
 Result<void> PagedKVCache::ensure_capacity(uint64_t seq_id, uint32_t new_total_tokens, uint64_t epoch) {
@@ -132,6 +149,10 @@ Result<void> PagedKVCache::ensure_capacity(uint64_t seq_id, uint32_t new_total_t
     if (seq.block_slots.size() >= blocks_needed) [[likely]] return ok();
     while (seq.block_slots.size() < blocks_needed) {
         auto h = slot_alloc_->allocate_first_slot(epoch);
+        if ((!h || h.value().slot_id >= cfg_.max_pages) && evict_idle_prefix_slot(epoch)) [[unlikely]] {
+            if (h) slot_alloc_->free_slot(h.value().slot_id, epoch);
+            h = slot_alloc_->allocate_first_slot(epoch);
+        }
         if (!h) [[unlikely]] return err("PagedKVCache out of KV page slots");
         uint32_t slot = h.value().slot_id;
         if (slot >= cfg_.max_pages) [[unlikely]] {

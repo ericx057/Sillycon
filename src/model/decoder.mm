@@ -73,6 +73,17 @@ struct DecoderRunner::Impl {
     id<MTLSharedEvent> host_gate = nil;
     uint64_t host_seq = 0;
 
+    ~Impl() {
+        drain();
+        if (residency) {
+            if (queue) [queue removeResidencySet:residency];
+            [residency endResidency];
+            [residency removeAllAllocations];
+            [residency commit];
+            residency = nil;
+        }
+    }
+
     void open_gate() { host_gate.signaledValue = host_seq; }
     void drain() {
         if (!pending) return;
@@ -671,7 +682,7 @@ Result<uint32_t> DecoderRunner::step(uint32_t token, uint32_t pos, std::vector<f
 }
 
 DecoderRunner::DecoderRunner() : impl_(std::make_unique<Impl>()) {}
-DecoderRunner::~DecoderRunner() { impl_->drain(); }
+DecoderRunner::~DecoderRunner() = default;
 
 const DecoderConfig& DecoderRunner::config() const { return impl_->cfg; }
 const Inkling2StepTiming& DecoderRunner::last_timing() const { return impl_->timing; }
@@ -682,6 +693,7 @@ void DecoderRunner::reset() {
 }
 
 Result<std::unique_ptr<DecoderRunner>> DecoderRunner::create(const std::string& path, const Inkling2Options& opts) {
+    @autoreleasepool {
     if (opts.max_ctx == 0) return err("max_ctx must be positive");
     auto r = std::unique_ptr<DecoderRunner>(new DecoderRunner());
     auto& m = *r->impl_;
@@ -716,6 +728,7 @@ Result<std::unique_ptr<DecoderRunner>> DecoderRunner::create(const std::string& 
     if (!set) return set.error();
     m.residency = set.value();
     return r;
+    }
 }
 
 }  // namespace sillycon

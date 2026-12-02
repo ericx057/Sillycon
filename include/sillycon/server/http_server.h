@@ -32,6 +32,10 @@ class LocalHttpServer {
 public:
     LocalHttpServer(InferenceEngine& engine, HttpServerConfig cfg = {});
     ~LocalHttpServer();
+    LocalHttpServer(const LocalHttpServer&) = delete;
+    LocalHttpServer& operator=(const LocalHttpServer&) = delete;
+    LocalHttpServer(LocalHttpServer&&) = delete;
+    LocalHttpServer& operator=(LocalHttpServer&&) = delete;
 
     Result<void> start();
     void stop();
@@ -49,7 +53,7 @@ private:
 
     InferenceEngine& engine_;
     HttpServerConfig cfg_;
-    int listen_fd_ = -1;
+    std::atomic<int> listen_fd_{-1};
     uint16_t bound_port_ = 0;
     std::atomic<bool> running_{false};
 };

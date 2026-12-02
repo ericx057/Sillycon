@@ -13,11 +13,11 @@ JitGarbageCollector::JitGarbageCollector(FirstSlotAllocator& allocator, uint64_t
 
 void JitGarbageCollector::defer_free(uint32_t slot_id, uint64_t retire_fence) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (!pending_.try_push(PendingSlot{slot_id, retire_fence})) [[unlikely]] {
-        allocator_.free_slot(slot_id, epoch_);
-        ++stats_.reclaimed_slots;
+    PendingSlot item{slot_id, retire_fence};
+    if (!pending_.try_push(item)) [[unlikely]] {
+        overflow_.push_back(item);
     }
-    stats_.pending_retirements = pending_.size();
+    stats_.pending_retirements = pending_.size() + overflow_.size();
 }
 
 size_t JitGarbageCollector::collect(uint64_t completed_fence, bool aggressive_purge) {
@@ -39,7 +39,22 @@ size_t JitGarbageCollector::collect(uint64_t completed_fence, bool aggressive_pu
             pending_.try_push(item);
         }
     }
-    stats_.pending_retirements = pending_.size();
+    if (!overflow_.empty()) [[unlikely]] {
+        size_t keep = 0;
+        for (size_t i = 0; i < overflow_.size(); ++i) {
+            const auto& item = overflow_[i];
+            if (item.retire_fence <= completed_fence) {
+                if (allocator_.free_slot(item.slot_id, epoch_)) {
+                    ++reclaimed_now;
+                    ++stats_.reclaimed_slots;
+                }
+            } else if (!pending_.try_push(item)) {
+                overflow_[keep++] = item;
+            }
+        }
+        overflow_.resize(keep);
+    }
+    stats_.pending_retirements = pending_.size() + overflow_.size();
 
     uint64_t grace = aggressive_purge ? 0 : purge_grace_epochs_;
     size_t purged = allocator_.purge_idle_tail_slabs(epoch_, grace);

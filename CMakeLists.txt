@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(sillycon LANGUAGES CXX OBJCXX)
+project(sillycon VERSION 0.1.0 LANGUAGES CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,6 +14,7 @@ add_compile_options(
     -Wpedantic
     -Wno-gnu-anonymous-struct
     -Wno-nested-anon-types
+    -Wno-overlength-strings
     $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
 )
 
@@ -26,7 +27,6 @@ set(CMAKE_OBJCXX_FLAGS_RELEASE "-O3 -mcpu=apple-m1 -DNDEBUG")
 
 find_library(METAL_FRAMEWORK Metal REQUIRED)
 find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
-find_library(ACCELERATE_FRAMEWORK Accelerate REQUIRED)
 
 set(KERNEL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/kernels/quant.metal
@@ -79,12 +79,12 @@ set(SILLYCON_SOURCES
 )
 
 add_library(sillycon_core STATIC ${SILLYCON_SOURCES})
+target_compile_definitions(sillycon_core PUBLIC SILLYCON_VERSION="${PROJECT_VERSION}")
 target_include_directories(sillycon_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(sillycon_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(sillycon_core PUBLIC
     ${METAL_FRAMEWORK}
     ${FOUNDATION_FRAMEWORK}
-    ${ACCELERATE_FRAMEWORK}
 )
 
 add_executable(sillycon src/cli/main.cpp src/cli/run_cmd.cpp)

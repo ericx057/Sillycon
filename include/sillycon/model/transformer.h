@@ -76,7 +76,9 @@ private:
     uint32_t max_batch_tokens_ = 0;
     uint32_t max_batch_seqs_ = 0;
     uint32_t max_blocks_per_seq_ = 0;
+    uint32_t max_logit_rows_ = 0;
     uint32_t flash_decode_splits_ = 8;
+    static constexpr uint32_t kMaxProbeClasses = 256;
 
     ActivationSlotPlan act_plan_;
     std::vector<MetalBuffer> act_slots_;

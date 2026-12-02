@@ -197,45 +197,48 @@ HttpResponse LocalHttpServer::handle_request(const HttpRequest& req) {
 }
 
 Result<void> LocalHttpServer::start() {
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd_ < 0) return err("Failed to create socket");
+    if (listen_fd_.load() >= 0) return err("Server is already running");
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return err("Failed to create socket");
 
     int opt = 1;
-    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(cfg_.port);
     if (::inet_pton(AF_INET, cfg_.host.c_str(), &addr.sin_addr) != 1) {
-        ::close(listen_fd_);
-        listen_fd_ = -1;
+        ::close(fd);
         return err("Invalid bind IP address: " + cfg_.host);
     }
 
-    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(listen_fd_);
-        listen_fd_ = -1;
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
         return err("Failed to bind server socket");
     }
 
     socklen_t len = sizeof(addr);
-    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
         bound_port_ = ntohs(addr.sin_port);
     }
 
-    if (::listen(listen_fd_, 16) != 0) {
-        ::close(listen_fd_);
-        listen_fd_ = -1;
+    if (::listen(fd, 16) != 0) {
+        ::close(fd);
         return err("Failed to listen on socket");
     }
 
+    listen_fd_.store(fd);
     running_.store(true);
     while (running_.load()) {
-        int client_fd = ::accept(listen_fd_, nullptr, nullptr);
+        int current_fd = listen_fd_.load();
+        if (current_fd < 0) break;
+        int client_fd = ::accept(current_fd, nullptr, nullptr);
         if (client_fd < 0) {
             if (!running_.load()) break;
             continue;
         }
+        int nosig = 1;
+        ::setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
 
         std::string raw;
         char buf[4096];
@@ -271,18 +274,24 @@ Result<void> LocalHttpServer::start() {
             resp = handle_request(parsed.value());
         }
         std::string wire = format_http_response(resp);
-        ::send(client_fd, wire.data(), wire.size(), 0);
+        size_t sent = 0;
+        while (sent < wire.size()) {
+            ssize_t n = ::send(client_fd, wire.data() + sent, wire.size() - sent, 0);
+            if (n <= 0) break;
+            sent += static_cast<size_t>(n);
+        }
         ::close(client_fd);
     }
+    stop();
     return ok();
 }
 
 void LocalHttpServer::stop() {
     running_.store(false);
-    if (listen_fd_ >= 0) {
-        ::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
+    int fd = listen_fd_.exchange(-1);
+    if (fd >= 0) {
+        ::shutdown(fd, SHUT_RDWR);
+        ::close(fd);
     }
 }
 

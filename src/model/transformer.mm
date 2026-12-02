@@ -73,10 +73,10 @@ Result<void> TransformerRunner::allocate_workspaces(uint32_t max_tokens, uint32_
     if (auto r = alloc_buf(partial_m_buf_, partial_entries * sizeof(float)); !r) return r;
     if (auto r = alloc_buf(partial_l_buf_, partial_entries * sizeof(float)); !r) return r;
 
-    uint32_t max_logit_rows = std::min<uint32_t>(max_tokens, 64);
-    if (auto r = alloc_buf(logits_buf_, static_cast<size_t>(max_logit_rows) * cfg.vocab_size * sizeof(uint16_t)); !r) return r;
-    if (auto r = alloc_buf(argmax_buf_, max_logit_rows * sizeof(uint32_t)); !r) return r;
-    if (auto r = alloc_buf(probe_scores_buf_, 256 * sizeof(float)); !r) return r;
+    max_logit_rows_ = std::min<uint32_t>(max_tokens, 64);
+    if (auto r = alloc_buf(logits_buf_, static_cast<size_t>(max_logit_rows_) * cfg.vocab_size * sizeof(uint16_t)); !r) return r;
+    if (auto r = alloc_buf(argmax_buf_, max_logit_rows_ * sizeof(uint32_t)); !r) return r;
+    if (auto r = alloc_buf(probe_scores_buf_, kMaxProbeClasses * sizeof(float)); !r) return r;
 
     return ok();
 }
@@ -90,6 +90,15 @@ Result<ForwardOutput> TransformerRunner::forward(const VarlenBatchInput& batch,
     if (M == 0 || B == 0) [[unlikely]] return err("Empty batch in TransformerRunner::forward");
     if (M > max_batch_tokens_ || B > max_batch_seqs_) [[unlikely]] {
         return err("Batch exceeds pre-allocated TransformerRunner workspace capacity");
+    }
+    if (batch.token_seq_local_id.size() < M || batch.token_positions.size() < M || batch.seq_kv_lens.size() < B) [[unlikely]] {
+        return err("Batch metadata size mismatch in TransformerRunner::forward");
+    }
+    if (batch.logit_token_indices.size() > max_logit_rows_) [[unlikely]] {
+        return err("logit_token_indices exceeds pre-allocated logit buffer capacity");
+    }
+    if (tap_hook && tap_hook->num_classes > kMaxProbeClasses) [[unlikely]] {
+        return err("ResidualTapHook num_classes exceeds probe score buffer capacity");
     }
 
     const auto& cfg = weights_->config;

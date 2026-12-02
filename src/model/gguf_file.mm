@@ -193,7 +193,11 @@ Result<std::unique_ptr<GgufFile>> GgufFile::open(const std::string& path) {
     }
 
     uint64_t alignment = 32;
-    if (f->has("general.alignment")) alignment = uint64_t(f->kv_["general.alignment"].nums.at(0));
+    if (f->has("general.alignment")) {
+        auto a = f->num("general.alignment");
+        if (!a || a.value() <= 0) return err("invalid general.alignment");
+        alignment = uint64_t(a.value());
+    }
     const uint64_t data_start = (c.pos() + alignment - 1) / alignment * alignment;
     for (auto& info : infos) {
         info.file_offset += data_start;

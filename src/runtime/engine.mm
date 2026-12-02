@@ -133,6 +133,23 @@ Result<GenerationResult> InferenceEngine::run_single_optimized(
     std::mt19937_64 rng(params.seed);
     uint64_t last_fence = 0;
 
+    struct SeqGuard {
+        PagedKVCache* main_kv;
+        PagedKVCache* draft_kv;
+        uint64_t seq_id;
+        uint64_t& fence;
+        bool released = false;
+        void release() {
+            if (released) return;
+            released = true;
+            main_kv->release_sequence(seq_id, fence);
+            if (draft_kv) draft_kv->release_sequence(seq_id, fence);
+            main_kv->gc_collect(fence, false);
+            if (draft_kv) draft_kv->gc_collect(fence, false);
+        }
+        ~SeqGuard() { release(); }
+    } seq_guard{kv_cache_.get(), draft_kv_.get(), seq_id, last_fence};
+
     auto t_prefill_start = std::chrono::steady_clock::now();
     bool use_tools = params.enable_residual_tools && tool_router_->is_ready();
 
@@ -343,9 +360,7 @@ Result<GenerationResult> InferenceEngine::run_single_optimized(
     result.telemetry.decode_ms =
         std::chrono::duration<double, std::milli>(t_decode_end - t_decode_start).count();
 
-    kv_cache_->release_sequence(seq_id, last_fence);
-    if (draft_kv_) draft_kv_->release_sequence(seq_id, last_fence);
-    kv_cache_->gc_collect(last_fence, false);
+    seq_guard.release();
 
     auto ast = kv_cache_->allocator_stats();
     auto gst = kv_cache_->gc_stats();
@@ -408,6 +423,18 @@ Result<std::vector<GenerationResult>> InferenceEngine::generate_batch(
     double batch_decode_ms = 0.0;
     double batch_gpu_ms = 0.0;
     uint64_t last_fence = 0;
+
+    struct BatchGuard {
+        ContinuousBatchScheduler& sched;
+        PagedKVCache& kv;
+        uint64_t& fence;
+        ~BatchGuard() {
+            for (const auto& seq : sched.active_sequences()) {
+                kv.release_sequence(seq.request.request_id, fence);
+            }
+            kv.gc_collect(fence, false);
+        }
+    } batch_guard{scheduler, *kv_cache_, last_fence};
 
     std::vector<size_t> active_indices;
     std::vector<bool> emits;

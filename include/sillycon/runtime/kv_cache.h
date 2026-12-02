@@ -62,6 +62,7 @@ private:
 
     static uint64_t hash_block(uint64_t parent_hash, const uint32_t* tokens, uint32_t count);
     void decrement_slot_ref(uint32_t slot_id, uint64_t retire_fence);
+    bool evict_idle_prefix_slot(uint64_t epoch);
 
     KvCacheConfig cfg_;
     std::shared_ptr<MetalDevice> device_;

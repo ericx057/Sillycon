@@ -373,6 +373,7 @@ void Inkling2Runner::reset() {
 }
 
 Result<std::unique_ptr<Inkling2Runner>> Inkling2Runner::create(const std::string& path, const Inkling2Options& opts) {
+    @autoreleasepool {
     if (opts.max_ctx == 0) return err("max_ctx must be positive");
     auto r = std::unique_ptr<Inkling2Runner>(new Inkling2Runner());
     auto& m = *r->impl_;
@@ -398,6 +399,7 @@ Result<std::unique_ptr<Inkling2Runner>> Inkling2Runner::create(const std::string
     if (auto s = m.allocate_runtime(); !s) return s.error();
     if (auto s = m.make_resident(); !s) return s.error();
     return r;
+    }
 }
 
 }  // namespace sillycon

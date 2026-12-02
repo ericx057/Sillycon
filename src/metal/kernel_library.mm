@@ -422,6 +422,7 @@ void GpuEncoder::flush(void* wait_event, uint64_t wait_value) {
 }
 
 void GpuEncoder::commit() {
+    if (!enc_) return;
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)enc_;
     [enc endEncoding];
     CFRelease(enc_);

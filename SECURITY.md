@@ -4,7 +4,7 @@
 
 | Sillycon | Supported |
 |---|---|
-| init | Yes |
+| 0.1.x | Yes |
 
 | Platform | Minimum |
 |---|---|

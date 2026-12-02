@@ -1,16 +1,31 @@
 # Sillycon
 
-Metal-native LLM inference engine for Apple Silicon. Single-user, unified-memory, decode-first.
+Sillycon is an Apple Silicon-focused, Metal-native LLM inference engine and harness designed for single-user, unified-memory Macs. Written in C++20 and Objective-C++ with zero third-party C++ dependencies (linking only Apple's `Metal` and `Foundation` frameworks), it targets decode-first latency, zero-copy weight loading, and architecture-agnostic Metal kernels.
 
 ## Features
 
-- GGUF loading via zero-copy `mmap` into `MTLBuffer`s held in a Metal residency set.
-- Generic decoder graph for `llama`, `mistral`, `granite`, `granitemoe`, `olmoe`, `phi3`, `qwen2`, `qwen2moe`, `qwen3`, `qwen3moe` (dense and MoE), plus the `inkling2_loop` architecture.
-- Weight formats decoded in-kernel: `F32`, `F16`, `BF16`, `Q8_0`, `Q5_K`, `MXFP4`, `NVFP4` (GGUF runner); `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, MLX `FP4`/`FP8`/`Q4` (engine runner).
-- Architecture-agnostic kernels: batched multi-matrix GEMV specialized per weight type via function constants, split-K attention decode with ring-buffer (sliding window) support, fused head norm + RoPE + KV write, MoE router top-k, expert GEMV by id.
-- KV cache: `f16` or TurboQuant-style 4-bit (`tq4`): random-sign Hadamard rotation, per-vector norm, 16-level Lloyd-Max codebook. About 3.8x smaller than `f16`.
-- Warm pre-reserved activation pool with selectable first-fit or best-fit placement and fragmentation stats.
-- OpenAI-compatible local HTTP server and residual-stream tool-call probe (engine runner).
+- **Zero-copy model loading**: Direct GGUF loading via `mmap` into `MTLBuffer`s pinned in a Metal residency set, plus MLX safetensors loading in the engine runner.
+- **Supported architectures**:
+  - Generic decoder (`sillycon run`): `llama`, `mistral`, `granite`, `granitemoe`, `olmoe`, `phi3`, `qwen2`, `qwen2moe`, `qwen3`, `qwen3moe` (dense and MoE).
+  - `inkling2_loop`: looped layers, sliding-window attention (SWA) ring buffer, relative position bias, short conv, residual state mix, MoE, and logit softcapping.
+- **In-kernel weight decoding**:
+  - Direct GGUF runner (`run`): `F32`, `F16`, `BF16`, `Q8_0`, `Q5_K`, `MXFP4`, `NVFP4`.
+  - Engine runner (`generate`, `serve`, `bench`, `calibrate-tools`): `FP16`, `BF16`, `FP8_E4M3`, `FP4_E2M1`, `MLX_AFFINE_Q4`, `Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`.
+- **Architecture-agnostic Metal kernels & micro-compiler**:
+  - Batched multi-matrix GEMV specialized per weight format via function constants, fused SwiGLU GEMV, batched prefill GEMM, and indirect grouped MoE GEMM.
+  - Split-K attention decode and flash attention prefill with sliding-window ring-buffer support, fused head norm + RoPE + KV write, and MoE top-k router.
+  - Runtime MSL micro-compiler with in-memory PSO fast table and Metal binary archive caching.
+- **KV cache compression & prefix caching**:
+  - Direct GGUF runner: `f16` or TurboQuant 4-bit (`tq4`) using random-sign Hadamard rotation, per-vector norm, and a 16-level Lloyd-Max codebook (~3.8x smaller than `f16`).
+  - Engine runner: paged KV cache supporting `fp16` and `fp8` (`--kv-fp8`) with block-hash prefix caching and automatic idle-slot eviction.
+- **Zero-allocation hot-path memory management**:
+  - Warm pre-reserved activation pool (`first-fit` or `best-fit`) with fragmentation and internal-waste stats.
+  - Bitmap slab allocator (`FirstSlotAllocator`) with fence-deferred JIT garbage collection and idle tail-slab purging.
+- **Serving & inference runtime**:
+  - Continuous batching scheduler with chunked prefill and varlen batching.
+  - Speculative decoding via adaptive n-gram drafting or an optional draft model (`--draft-model`).
+  - Residual-stream linear tool-call probe (`calibrate-tools`) for early-exit tool dispatch.
+  - Local OpenAI-compatible HTTP server (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`), bound to `127.0.0.1` by default.
 
 ## Requirements
 
@@ -20,8 +35,19 @@ See [SECURITY.md](SECURITY.md#supported-versions) for supported versions.
 - macOS 15 or later
 - Xcode 16 or later (Metal toolchain)
 - CMake 3.22 or later
+- Optional: Python 3 + `numpy` for logit comparison (`bench/compare_logits.py`)
 
-## Build and test
+## Setup
+
+Run the setup script to verify prerequisites, build in Release mode, and run the full test suite:
+
+```bash
+./setup.sh
+```
+
+Options: `./setup.sh --debug` (Debug build), `./setup.sh --no-test` (skip `ctest`).
+
+Or build and test manually with CMake:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -32,10 +58,25 @@ ctest --test-dir build --output-on-failure
 ## Usage
 
 ```bash
+# Inspect Metal device and optional model config
+./build/sillycon info
+./build/sillycon info --model model.gguf
+
+# Direct GGUF runner (dense & MoE)
 ./build/sillycon run --model model.gguf --tokens "1 2 3" --gen 128
 ./build/sillycon run --model model.gguf --tokens "1 2 3" --gen 128 --kv tq4 --best-fit
 ./build/sillycon run --model model.gguf --tokens "1 2 3" --gen 32 --logits-out logits.bin
+
+# Engine runner: text generation, synthetic/model benchmark, and local OpenAI-compatible server
+./build/sillycon generate --model /path/to/model --prompt "Hello" --max-tokens 128
+./build/sillycon bench --quant fp4 --layers 8 --hidden 1024 --prompt-len 64 --gen-len 64
 ./build/sillycon serve --model /path/to/mlx-model --host 127.0.0.1 --port 8080
+
+# Residual-stream tool probe calibration
+./build/sillycon calibrate-tools --model /path/to/model --tools tools.json --out probe.safetensors
+
+# Print version
+./build/sillycon --version
 ```
 
 `run` prints `prefill_tps`, `decode_tps`, `decode_gpu_tps` and activation pool statistics.
@@ -76,13 +117,22 @@ Reproduce with `bench/run.sh`; compare logits with `bench/compare_logits.py`.
 
 | Path | Contents |
 |---|---|
-| `include/sillycon/` | Public headers |
-| `src/metal/kernels/` | Metal kernels |
-| `src/model/` | GGUF parsing, weight binding, model graphs |
-| `src/runtime/`, `src/server/` | Engine, scheduler, HTTP server |
+| `setup.sh` | Prerequisite check, Release build, and test runner |
+| `include/sillycon/` | Public C++20 headers |
+| `src/metal/` | Metal device wrapper, micro-compiler, and MSL kernels (`src/metal/kernels/`) |
+| `src/memory/` | Activation pool allocator, first-slot slab allocator, and JIT GC |
+| `src/model/` | GGUF/MLX loaders, tokenizer, weight binding, and model graphs |
+| `src/runtime/`, `src/server/` | Engine, paged KV cache, scheduler, speculative decoding, HTTP server |
+| `src/cli/` | CLI entrypoint and `run` subcommand |
 | `tests/` | Unit and integration tests |
-| `bench/` | Benchmark scripts |
-| `benchmark/` | Benchmark results |
+| `bench/` | Benchmark and logit-comparison scripts |
+| `benchmark/` | Recorded benchmark results and charts |
+
+## Contributing and Security
+
+- Contribution guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Security policy: [SECURITY.md](SECURITY.md)
+- Release history: [CHANGELOG.md](CHANGELOG.md)
 
 ## License
 
