@@ -36,6 +36,13 @@ struct ParsedChatRequest {
     bool stream = false;
     bool include_usage = false;
     bool tools_enabled = false;
+    bool is_inkling2 = false;
+};
+
+struct Inkling2ParsedOutput {
+    std::string content;
+    std::string reasoning;
+    std::vector<ParsedToolCall> tool_calls;
 };
 
 int64_t unix_timestamp_now();
@@ -44,6 +51,7 @@ std::string error_body(const std::string& message, const std::string& type);
 Result<ParsedChatRequest> parse_chat_request(const std::string& body, const Tokenizer& tokenizer);
 bool trim_at_stop_sequence(std::string& text, const std::vector<std::string>& stops);
 std::vector<ParsedToolCall> extract_tool_calls_from_text(const std::string& text, std::string& cleaned_text);
+Inkling2ParsedOutput parse_inkling2_output(const std::string& raw);
 JsonValue make_usage_json(const TelemetrySnapshot& t);
 JsonValue make_model_entry(const std::string& model_name, int64_t created);
 std::string format_sse_data(const JsonValue& payload);

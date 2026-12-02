@@ -91,6 +91,7 @@ set(SILLYCON_SOURCES
     src/runtime/speculative.mm
     src/runtime/residual_tools.mm
     src/runtime/engine.mm
+    src/server/direct_gguf_backend.mm
     src/server/http_server.cpp
     src/server/openai_protocol.cpp
     src/server/opencode_config.cpp

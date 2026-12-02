@@ -101,9 +101,12 @@ std::string build_tools_instruction(const JsonValue::Array& tools) {
     return out;
 }
 
-enum class ChatTemplateKind { Default, ChatML, Llama3 };
+enum class ChatTemplateKind { Default, ChatML, Llama3, Inkling2 };
 
 ChatTemplateKind detect_chat_template(const Tokenizer& tokenizer) {
+    if (tokenizer.has_token("<|message_user|>") && tokenizer.has_token("<|end_message|>")) {
+        return ChatTemplateKind::Inkling2;
+    }
     if (tokenizer.has_token("<|im_start|>") && tokenizer.has_token("<|im_end|>")) {
         return ChatTemplateKind::ChatML;
     }
@@ -111,6 +114,140 @@ ChatTemplateKind detect_chat_template(const Tokenizer& tokenizer) {
         return ChatTemplateKind::Llama3;
     }
     return ChatTemplateKind::Default;
+}
+
+std::string format_inkling2_prompt(
+    const JsonValue::Array& messages,
+    const JsonValue* tools,
+    bool tool_choice_none,
+    const std::string& reasoning_effort) {
+    std::string prompt;
+    if (!tool_choice_none && tools && tools->is_array() && !tools->as_array().empty()) {
+        JsonValue::Array specs;
+        for (const auto& tool : tools->as_array()) {
+            if (!tool.is_object()) continue;
+            const auto* fn = tool.find("function");
+            const JsonValue& src = (fn && fn->is_object()) ? *fn : tool;
+            const auto* name = src.find("name");
+            if (!name || !name->is_string()) continue;
+            JsonValue::Object spec;
+            if (const auto* d = src.find("description"); d && d->is_string()) {
+                spec["description"] = d->as_string();
+            } else {
+                spec["description"] = "";
+            }
+            spec["name"] = name->as_string();
+            if (const auto* p = src.find("parameters"); p && p->is_object()) {
+                spec["parameters"] = *p;
+            } else {
+                spec["parameters"] = JsonValue::Object{};
+            }
+            if (const auto* t = tool.find("type"); t && t->is_string()) {
+                spec["type"] = t->as_string();
+            } else {
+                spec["type"] = "function";
+            }
+            specs.emplace_back(std::move(spec));
+        }
+        if (!specs.empty()) {
+            prompt += "<|message_system|>tool_declare<|content_xml|>" +
+                      JsonValue(std::move(specs)).dump() + "<|end_message|>";
+        }
+    }
+
+    auto emit_effort = [&]() {
+        prompt += "<|message_system|><|content_text|>Thinking effort level: " +
+                  reasoning_effort + "<|end_message|>";
+    };
+
+    bool effort_emitted = false;
+    for (const auto& m : messages) {
+        if (!m.is_object()) continue;
+        const auto* role_v = m.find("role");
+        if (!role_v || !role_v->is_string()) continue;
+        std::string role = role_v->as_string();
+        if (role == "developer") role = "system";
+
+        if (!effort_emitted && role != "system") {
+            emit_effort();
+            effort_emitted = true;
+        }
+
+        std::string rtok;
+        if (role == "system") rtok = "<|message_system|>";
+        else if (role == "user") rtok = "<|message_user|>";
+        else if (role == "assistant") rtok = "<|message_model|>";
+        else if (role == "tool") {
+            rtok = "<|message_tool|>";
+            if (const auto* name = m.find("name"); name && name->is_string() && !name->as_string().empty()) {
+                rtok += name->as_string();
+            } else if (const auto* tcid = m.find("tool_call_id"); tcid && tcid->is_string()) {
+                for (const auto& prev : messages) {
+                    if (!prev.is_object()) continue;
+                    const auto* pr = prev.find("role");
+                    const auto* ptcs = prev.find("tool_calls");
+                    if (!pr || !pr->is_string() || pr->as_string() != "assistant" || !ptcs || !ptcs->is_array()) continue;
+                    for (const auto& tc : ptcs->as_array()) {
+                        const auto* id = tc.find("id");
+                        const auto* fn = tc.find("function");
+                        if (id && id->is_string() && id->as_string() == tcid->as_string() && fn && fn->is_object()) {
+                            if (const auto* fn_name = fn->find("name"); fn_name && fn_name->is_string()) {
+                                rtok += fn_name->as_string();
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            rtok = "<|message_user|>";
+        }
+
+        if (role == "assistant") {
+            if (const auto* rc = m.find("reasoning_content"); rc && rc->is_string() && !rc->as_string().empty()) {
+                prompt += rtok + "<|content_thinking|>" + rc->as_string() + "<|end_message|>";
+            }
+        }
+
+        std::string text = extract_message_content(m);
+        const auto* tcs = m.find("tool_calls");
+        bool has_tcs = (role == "assistant" && tcs && tcs->is_array() && !tcs->as_array().empty());
+        if (!text.empty() || !has_tcs) {
+            prompt += rtok + "<|content_text|>" + text + "<|end_message|>";
+        }
+
+        if (has_tcs) {
+            for (const auto& tc : tcs->as_array()) {
+                if (!tc.is_object()) continue;
+                const auto* fn = tc.find("function");
+                if (!fn || !fn->is_object()) continue;
+                const auto* name = fn->find("name");
+                if (!name || !name->is_string()) continue;
+                JsonValue args_obj = JsonValue::Object{};
+                if (const auto* args = fn->find("arguments")) {
+                    if (args->is_string()) {
+                        auto parsed_args = parse_json(args->as_string());
+                        if (parsed_args && parsed_args.value().is_object()) {
+                            args_obj = std::move(parsed_args.value());
+                        }
+                    } else if (args->is_object()) {
+                        args_obj = *args;
+                    }
+                }
+                JsonValue::Object inv;
+                inv["name"] = name->as_string();
+                inv["args"] = std::move(args_obj);
+                prompt += "<|message_model|>" + name->as_string() + "<|content_invoke_tool_json|>" +
+                          JsonValue(std::move(inv)).dump() + "<|end_message|>";
+            }
+        }
+
+        if (role == "assistant") {
+            prompt += "<|content_model_end_sampling|>";
+        }
+    }
+
+    if (!effort_emitted) emit_effort();
+    return prompt;
 }
 
 void append_turn(std::string& prompt, ChatTemplateKind kind, const std::string& role, const std::string& content) {
@@ -122,6 +259,7 @@ void append_turn(std::string& prompt, ChatTemplateKind kind, const std::string& 
             prompt += "<|start_header_id|>" + role + "<|end_header_id|>\n\n" + content + "<|eot_id|>";
             break;
         case ChatTemplateKind::Default:
+        case ChatTemplateKind::Inkling2:
             prompt += "<|" + role + "|>\n" + content + "\n";
             break;
     }
@@ -136,6 +274,7 @@ void append_assistant_prefix(std::string& prompt, ChatTemplateKind kind) {
             prompt += "<|start_header_id|>assistant<|end_header_id|>\n\n";
             break;
         case ChatTemplateKind::Default:
+        case ChatTemplateKind::Inkling2:
             prompt += "<|assistant|>\n";
             break;
     }
@@ -242,6 +381,25 @@ Result<ParsedChatRequest> parse_chat_request(const std::string& body, const Toke
     }
 
     ChatTemplateKind tmpl = detect_chat_template(tokenizer);
+    if (tmpl == ChatTemplateKind::Inkling2) {
+        req.is_inkling2 = true;
+        if (auto id = tokenizer.token_id("<|content_model_end_sampling|>")) {
+            req.params.stop_token_ids.push_back(*id);
+        }
+        std::string effort = "0.2";
+        if (const auto* re = obj.find("reasoning_effort"); re && re->is_string()) {
+            const std::string& e = re->as_string();
+            if (e == "none") effort = "0";
+            else if (e == "minimal") effort = "0.1";
+            else if (e == "low") effort = "0.2";
+            else if (e == "medium") effort = "0.7";
+            else if (e == "high") effort = "0.9";
+            else if (e == "xhigh" || e == "max") effort = "0.99";
+        }
+        req.prompt = format_inkling2_prompt(msgs->as_array(), obj.find("tools"), tool_choice_none, effort);
+        return req;
+    }
+
     if (tmpl == ChatTemplateKind::ChatML) {
         if (auto id = tokenizer.token_id("<|im_end|>")) req.params.stop_token_ids.push_back(*id);
     } else if (tmpl == ChatTemplateKind::Llama3) {
@@ -338,6 +496,7 @@ std::vector<ParsedToolCall> extract_tool_calls_from_text(const std::string& text
                 ParsedToolCall tc;
                 tc.name = name->as_string();
                 const auto* args = parsed.value().find("arguments");
+                if (!args) args = parsed.value().find("args");
                 if (!args || args->is_null()) {
                     tc.arguments_json = "{}";
                 } else if (args->is_string()) {
@@ -360,6 +519,75 @@ std::vector<ParsedToolCall> extract_tool_calls_from_text(const std::string& text
 
     cleaned_text = calls.empty() ? text : trim_ascii(remaining);
     return calls;
+}
+
+Inkling2ParsedOutput parse_inkling2_output(const std::string& raw) {
+    constexpr std::string_view kModelTag = "<|message_model|>";
+    constexpr std::string_view kTextTag = "<|content_text|>";
+    constexpr std::string_view kThinkTag = "<|content_thinking|>";
+    constexpr std::string_view kToolTag = "<|content_invoke_tool_json|>";
+    constexpr std::string_view kEndMsg = "<|end_message|>";
+    constexpr std::string_view kEndSampling = "<|content_model_end_sampling|>";
+
+    Inkling2ParsedOutput out;
+    std::string text = raw;
+    if (size_t es = text.find(kEndSampling); es != std::string::npos) {
+        text.resize(es);
+    }
+
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t next_text = text.find(kTextTag, pos);
+        size_t next_think = text.find(kThinkTag, pos);
+        size_t next_tool = text.find(kToolTag, pos);
+        size_t next_tag = std::min({next_text, next_think, next_tool});
+        if (next_tag == std::string::npos) {
+            std::string tail = text.substr(pos);
+            if (size_t mt = tail.find(kModelTag); mt != std::string::npos) {
+                tail.erase(mt, kModelTag.size());
+            }
+            if (size_t em = tail.find(kEndMsg); em != std::string::npos) {
+                tail.erase(em, kEndMsg.size());
+            }
+            out.content += tail;
+            break;
+        }
+
+        size_t tag_len = 0;
+        enum class Kind { Text, Think, Tool } kind = Kind::Text;
+        if (next_tag == next_text) { tag_len = kTextTag.size(); kind = Kind::Text; }
+        else if (next_tag == next_think) { tag_len = kThinkTag.size(); kind = Kind::Think; }
+        else { tag_len = kToolTag.size(); kind = Kind::Tool; }
+
+        size_t body_start = next_tag + tag_len;
+        size_t body_end = text.find(kEndMsg, body_start);
+        std::string payload = (body_end == std::string::npos)
+            ? text.substr(body_start)
+            : text.substr(body_start, body_end - body_start);
+        pos = (body_end == std::string::npos) ? text.size() : body_end + kEndMsg.size();
+
+        if (kind == Kind::Text) {
+            out.content += payload;
+        } else if (kind == Kind::Think) {
+            out.reasoning += payload;
+        } else {
+            auto parsed = parse_json(trim_ascii(payload));
+            if (parsed && parsed.value().is_object()) {
+                const auto* name = parsed.value().find("name");
+                if (name && name->is_string() && !name->as_string().empty()) {
+                    ParsedToolCall tc;
+                    tc.name = name->as_string();
+                    const auto* args = parsed.value().find("args");
+                    if (!args) args = parsed.value().find("arguments");
+                    if (!args || args->is_null()) tc.arguments_json = "{}";
+                    else if (args->is_string()) tc.arguments_json = args->as_string();
+                    else tc.arguments_json = args->dump();
+                    out.tool_calls.push_back(std::move(tc));
+                }
+            }
+        }
+    }
+    return out;
 }
 
 JsonValue make_usage_json(const TelemetrySnapshot& t) {

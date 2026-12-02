@@ -165,73 +165,105 @@ Result<Tokenizer> Tokenizer::load_from_dir(const std::string& model_dir) {
 
 std::vector<uint32_t> Tokenizer::encode_segment(const std::string& segment) const {
     if (segment.empty()) return {};
-    std::string transformed = segment;
-    if (uses_gpt2_bytes_) {
-        transformed = replace_all(transformed, " ", "\xC4\xA0");
-        transformed = replace_all(transformed, "\n", "\xC4\x8A");
-    }
 
-    if (merge_ranks_.empty()) {
-        std::vector<uint32_t> ids;
-        size_t pos = 0;
-        while (pos < transformed.size()) {
-            size_t max_len = std::min<size_t>(24, transformed.size() - pos);
-            bool matched = false;
-            for (size_t len = max_len; len >= 1; --len) {
-                auto it = token_to_id_.find(transformed.substr(pos, len));
-                if (it != token_to_id_.end()) {
-                    ids.push_back(it->second);
-                    pos += len;
-                    matched = true;
-                    break;
+    auto encode_piece = [&](const std::string& piece) -> std::vector<uint32_t> {
+        std::string transformed = piece;
+        if (uses_gpt2_bytes_) {
+            transformed = replace_all(transformed, " ", "\xC4\xA0");
+            transformed = replace_all(transformed, "\n", "\xC4\x8A");
+            transformed = replace_all(transformed, "\t", "\xC4\x89");
+            transformed = replace_all(transformed, "\r", "\xC4\x8D");
+        }
+
+        if (merge_ranks_.empty()) {
+            std::vector<uint32_t> ids;
+            size_t pos = 0;
+            while (pos < transformed.size()) {
+                size_t max_len = std::min<size_t>(24, transformed.size() - pos);
+                bool matched = false;
+                for (size_t len = max_len; len >= 1; --len) {
+                    auto it = token_to_id_.find(transformed.substr(pos, len));
+                    if (it != token_to_id_.end()) {
+                        ids.push_back(it->second);
+                        pos += len;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    ids.push_back(unk_id_);
+                    ++pos;
                 }
             }
-            if (!matched) {
-                ids.push_back(unk_id_);
-                ++pos;
+            return ids;
+        }
+
+        if (auto direct = token_to_id_.find(transformed); direct != token_to_id_.end()) {
+            return {direct->second};
+        }
+
+        std::vector<std::string> symbols;
+        for (size_t i = 0; i < transformed.size();) {
+            unsigned char c = static_cast<unsigned char>(transformed[i]);
+            size_t len = 1;
+            if ((c & 0xE0u) == 0xC0u && i + 1 < transformed.size()) len = 2;
+            else if ((c & 0xF0u) == 0xE0u && i + 2 < transformed.size()) len = 3;
+            else if ((c & 0xF8u) == 0xF0u && i + 3 < transformed.size()) len = 4;
+            symbols.push_back(transformed.substr(i, len));
+            i += len;
+        }
+
+        while (symbols.size() >= 2) {
+            uint32_t best_rank = std::numeric_limits<uint32_t>::max();
+            size_t best_idx = std::string::npos;
+            for (size_t i = 0; i + 1 < symbols.size(); ++i) {
+                auto it = merge_ranks_.find(symbols[i] + " " + symbols[i + 1]);
+                if (it != merge_ranks_.end() && it->second < best_rank) {
+                    best_rank = it->second;
+                    best_idx = i;
+                }
+            }
+            if (best_idx == std::string::npos) break;
+            symbols[best_idx] += symbols[best_idx + 1];
+            symbols.erase(symbols.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+        }
+
+        std::vector<uint32_t> out;
+        out.reserve(symbols.size());
+        for (const auto& sym : symbols) {
+            auto it = token_to_id_.find(sym);
+            if (it != token_to_id_.end()) {
+                out.push_back(it->second);
+            } else {
+                for (char ch : sym) {
+                    auto cit = token_to_id_.find(std::string(1, ch));
+                    out.push_back(cit != token_to_id_.end() ? cit->second : unk_id_);
+                }
             }
         }
-        return ids;
-    }
+        return out;
+    };
 
-    std::vector<std::string> symbols;
-    for (size_t i = 0; i < transformed.size();) {
-        unsigned char c = static_cast<unsigned char>(transformed[i]);
-        size_t len = 1;
-        if ((c & 0xE0u) == 0xC0u && i + 1 < transformed.size()) len = 2;
-        else if ((c & 0xF0u) == 0xE0u && i + 2 < transformed.size()) len = 3;
-        else if ((c & 0xF8u) == 0xF0u && i + 3 < transformed.size()) len = 4;
-        symbols.push_back(transformed.substr(i, len));
-        i += len;
-    }
-
-    while (symbols.size() >= 2) {
-        uint32_t best_rank = std::numeric_limits<uint32_t>::max();
-        size_t best_idx = std::string::npos;
-        for (size_t i = 0; i + 1 < symbols.size(); ++i) {
-            auto it = merge_ranks_.find(symbols[i] + " " + symbols[i + 1]);
-            if (it != merge_ranks_.end() && it->second < best_rank) {
-                best_rank = it->second;
-                best_idx = i;
-            }
-        }
-        if (best_idx == std::string::npos) break;
-        symbols[best_idx] += symbols[best_idx + 1];
-        symbols.erase(symbols.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+    if (merge_ranks_.empty() || segment.size() <= 48) {
+        return encode_piece(segment);
     }
 
     std::vector<uint32_t> out;
-    out.reserve(symbols.size());
-    for (const auto& sym : symbols) {
-        auto it = token_to_id_.find(sym);
-        if (it != token_to_id_.end()) {
-            out.push_back(it->second);
+    size_t i = 0;
+    while (i < segment.size()) {
+        size_t start = i;
+        if (segment[i] == '\n' || segment[i] == '\r') {
+            ++i;
+            while (i < segment.size() && (segment[i] == '\n' || segment[i] == '\r') && (i - start) < 16) ++i;
         } else {
-            for (char ch : sym) {
-                auto cit = token_to_id_.find(std::string(1, ch));
-                out.push_back(cit != token_to_id_.end() ? cit->second : unk_id_);
+            if (segment[i] == ' ' || segment[i] == '\t') ++i;
+            while (i < segment.size() && segment[i] != ' ' && segment[i] != '\n' &&
+                   segment[i] != '\r' && segment[i] != '\t' && (i - start) < 48) {
+                ++i;
             }
         }
+        auto sub = encode_piece(segment.substr(start, i - start));
+        out.insert(out.end(), sub.begin(), sub.end());
     }
     return out;
 }
@@ -274,6 +306,8 @@ std::string Tokenizer::decode_token(uint32_t token_id) const {
     if (uses_gpt2_bytes_) {
         s = replace_all(s, "\xC4\xA0", " ");
         s = replace_all(s, "\xC4\x8A", "\n");
+        s = replace_all(s, "\xC4\x89", "\t");
+        s = replace_all(s, "\xC4\x8D", "\r");
     }
     s = replace_all(s, "\xE2\x96\x81", " ");
     return s;

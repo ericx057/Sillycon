@@ -17,11 +17,13 @@
 #pragma once
 
 #include "sillycon/runtime/engine.h"
+#include "sillycon/server/chat_backend.h"
 #include "sillycon/types.h"
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -53,6 +55,7 @@ struct ParsedToolCall {
 
 class LocalHttpServer {
 public:
+    LocalHttpServer(ChatBackend& backend, HttpServerConfig cfg = {});
     LocalHttpServer(InferenceEngine& engine, HttpServerConfig cfg = {});
     ~LocalHttpServer();
     LocalHttpServer(const LocalHttpServer&) = delete;
@@ -82,7 +85,8 @@ private:
         const std::string& body,
         const std::function<bool(const std::string& wire_bytes)>& on_wire_bytes);
 
-    InferenceEngine& engine_;
+    std::unique_ptr<ChatBackend> owned_backend_;
+    ChatBackend& backend_;
     HttpServerConfig cfg_;
     std::atomic<int> listen_fd_{-1};
     std::atomic<uint16_t> bound_port_{0};

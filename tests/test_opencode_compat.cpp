@@ -27,6 +27,7 @@ using namespace sillycon;
 
 TEST_CASE(derive_model_id_handles_files_dirs_and_edge_cases) {
     REQUIRE(derive_model_id_from_path("/models/Qwen3-8B-Q4_K_M.gguf") == "Qwen3-8B-Q4_K_M");
+    REQUIRE(derive_model_id_from_path("/models/Inkling-2-Mini-UD-Q4_K_M.gguf.crdownload") == "Inkling-2-Mini-UD-Q4_K_M");
     REQUIRE(derive_model_id_from_path("/models/qwen3-coder/") == "qwen3-coder");
     REQUIRE(derive_model_id_from_path("my model/v1.0.gguf") == "v1.0");
     REQUIRE(derive_model_id_from_path("My Model Name.gguf") == "My-Model-Name");

@@ -81,6 +81,9 @@ std::string derive_model_id_from_path(const std::string& model_path) {
     while (p.has_relative_path() && p.filename().empty()) {
         p = p.parent_path();
     }
+    if (p.extension() == ".crdownload") {
+        p = p.parent_path() / p.stem();
+    }
     std::string name = p.extension() == ".gguf" ? p.stem().string() : p.filename().string();
     return sanitize_model_id(name);
 }

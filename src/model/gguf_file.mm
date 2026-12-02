@@ -84,7 +84,7 @@ Result<double> read_scalar(Cursor& c, uint32_t t) {
     }
 }
 
-Result<GgufValue> read_value(Cursor& c, uint32_t t) {
+Result<GgufValue> read_value(Cursor& c, uint32_t t, bool keep_str_array) {
     GgufValue out;
     if (t == 8) {
         auto s = c.read_string();
@@ -104,9 +104,11 @@ Result<GgufValue> read_value(Cursor& c, uint32_t t) {
     if (n.value() > kMaxArrayItems) return err("GGUF array too large");
     out.is_array = true;
     if (et.value() == 8) {
+        if (keep_str_array) out.strs.reserve(n.value());
         for (uint64_t i = 0; i < n.value(); ++i) {
             auto s = c.read_string();
             if (!s) return s.error();
+            if (keep_str_array) out.strs.push_back(std::move(s.value()));
         }
         return out;
     }
@@ -176,7 +178,9 @@ Result<std::unique_ptr<GgufFile>> GgufFile::open(const std::string& path) {
         if (!key) return key.error();
         auto t = c.read<uint32_t>();
         if (!t) return t.error();
-        auto v = read_value(c, t.value());
+        const bool keep_str_arr =
+            key.value() == "tokenizer.ggml.tokens" || key.value() == "tokenizer.ggml.merges";
+        auto v = read_value(c, t.value(), keep_str_arr);
         if (!v) return v.error();
         f->kv_[key.value()] = std::move(v.value());
     }
@@ -241,6 +245,12 @@ Result<std::vector<double>> GgufFile::arr(const std::string& key) const {
     auto it = kv_.find(key);
     if (it == kv_.end() || !it->second.is_array) return err("missing array key " + key);
     return it->second.nums;
+}
+
+Result<std::vector<std::string>> GgufFile::str_arr(const std::string& key) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end() || !it->second.is_array) return err("missing string array key " + key);
+    return it->second.strs;
 }
 
 Result<std::string> GgufFile::str(const std::string& key) const {

@@ -166,8 +166,13 @@ std::string strip_query_string(const std::string& path) {
 
 }  // namespace
 
+LocalHttpServer::LocalHttpServer(ChatBackend& backend, HttpServerConfig cfg)
+    : backend_(backend), cfg_(std::move(cfg)) {}
+
 LocalHttpServer::LocalHttpServer(InferenceEngine& engine, HttpServerConfig cfg)
-    : engine_(engine), cfg_(std::move(cfg)) {}
+    : owned_backend_(std::make_unique<EngineChatBackend>(engine)),
+      backend_(*owned_backend_),
+      cfg_(std::move(cfg)) {}
 
 LocalHttpServer::~LocalHttpServer() {
     stop();
@@ -210,12 +215,13 @@ std::vector<ParsedToolCall> LocalHttpServer::extract_tool_calls(const std::strin
 }
 
 HttpResponse LocalHttpServer::handle_health() {
-    auto t = engine_.telemetry();
+    auto t = backend_.telemetry();
     JsonValue::Object root;
     root["status"] = "ok";
-    root["device"] = engine_.device_info().name;
-    root["unified_memory"] = engine_.device_info().has_unified_memory;
+    root["device"] = backend_.device_info().name;
+    root["unified_memory"] = backend_.device_info().has_unified_memory;
     root["model"] = cfg_.model_name;
+    root["architecture"] = backend_.architecture();
     JsonValue::Object stats;
     stats["decode_tps"] = t.decode_tps();
     stats["effective_tps"] = t.effective_tps();
@@ -246,7 +252,7 @@ HttpResponse LocalHttpServer::handle_model_by_id(const std::string& model_id) {
 }
 
 HttpResponse LocalHttpServer::handle_chat_completions(const std::string& body) {
-    auto req_res = parse_chat_request(body, engine_.tokenizer());
+    auto req_res = parse_chat_request(body, backend_.tokenizer());
     if (!req_res) {
         return {400, "application/json", error_body(req_res.error().message, "invalid_request_error")};
     }
@@ -264,13 +270,14 @@ HttpResponse LocalHttpServer::handle_chat_completions(const std::string& body) {
         return {200, "text/event-stream; charset=utf-8", std::move(sse_body)};
     }
 
-    auto gen = engine_.generate(req.prompt, req.params);
+    auto gen = backend_.generate(req.prompt, req.params);
     if (!gen) {
         return {500, "application/json", error_body(gen.error().message, "server_error")};
     }
 
     const auto& g = gen.value();
     std::string text = g.text;
+    std::string reasoning;
     std::string finish_reason = g.finish_reason;
     if (trim_at_stop_sequence(text, req.stop_sequences)) finish_reason = "stop";
 
@@ -278,7 +285,12 @@ HttpResponse LocalHttpServer::handle_chat_completions(const std::string& body) {
     for (const auto& tc : g.tool_calls) {
         all_tool_calls.push_back({tc.tool_name, tc.arguments_json});
     }
-    if (req.tools_enabled) {
+    if (req.is_inkling2) {
+        auto parsed_ink = parse_inkling2_output(text);
+        text = std::move(parsed_ink.content);
+        reasoning = std::move(parsed_ink.reasoning);
+        for (auto& tc : parsed_ink.tool_calls) all_tool_calls.push_back(std::move(tc));
+    } else if (req.tools_enabled) {
         std::string cleaned;
         auto parsed_calls = extract_tool_calls_from_text(text, cleaned);
         if (!parsed_calls.empty()) {
@@ -289,6 +301,9 @@ HttpResponse LocalHttpServer::handle_chat_completions(const std::string& body) {
 
     JsonValue::Object message;
     message["role"] = "assistant";
+    if (!reasoning.empty()) {
+        message["reasoning_content"] = reasoning;
+    }
     if (!all_tool_calls.empty()) {
         message["content"] = text.empty() ? JsonValue(nullptr) : JsonValue(text);
         JsonValue::Array tcs;
@@ -336,7 +351,7 @@ HttpResponse LocalHttpServer::handle_chat_completions(const std::string& body) {
 void LocalHttpServer::handle_chat_completions_streaming(
     const std::string& body,
     const std::function<bool(const std::string& wire_bytes)>& on_wire_bytes) {
-    auto req_res = parse_chat_request(body, engine_.tokenizer());
+    auto req_res = parse_chat_request(body, backend_.tokenizer());
     if (!req_res) {
         on_wire_bytes(format_http_response(
             {400, "application/json", error_body(req_res.error().message, "invalid_request_error")}));
@@ -372,10 +387,22 @@ void LocalHttpServer::handle_chat_completions_streaming(
     for (const auto& s : req.stop_sequences) max_stop_len = std::max(max_stop_len, s.size());
     size_t emitted_tool_calls = 0;
 
+    enum class InkSection { Header, Text, Thinking, Tool };
+    InkSection ink_section = InkSection::Header;
+    std::string ink_tool_buf;
+
     auto emit_text = [&](const std::string& s) {
         if (!client_alive || s.empty()) return;
         JsonValue::Object delta;
         delta["content"] = s;
+        client_alive = on_wire_bytes(format_sse_data(
+            make_sse_chunk(chunk_id, created, cfg_.model_name, std::move(delta), std::nullopt)));
+    };
+
+    auto emit_reasoning = [&](const std::string& s) {
+        if (!client_alive || s.empty()) return;
+        JsonValue::Object delta;
+        delta["reasoning_content"] = s;
         client_alive = on_wire_bytes(format_sse_data(
             make_sse_chunk(chunk_id, created, cfg_.model_name, std::move(delta), std::nullopt)));
     };
@@ -392,8 +419,53 @@ void LocalHttpServer::handle_chat_completions_streaming(
             make_sse_chunk(chunk_id, created, cfg_.model_name, std::move(delta), std::nullopt)));
     };
 
-    auto gen = engine_.generate(req.prompt, req.params, [&](const std::string& piece) {
+    auto gen = backend_.generate(req.prompt, req.params, [&](const std::string& piece) {
         if (!client_alive || hit_stop || piece.empty()) return;
+
+        if (req.is_inkling2) {
+            if (piece == "<|message_model|>" || piece == "<|content_model_end_sampling|>") {
+                ink_section = InkSection::Header;
+                return;
+            }
+            if (piece == "<|content_text|>") {
+                ink_section = InkSection::Text;
+                return;
+            }
+            if (piece == "<|content_thinking|>") {
+                ink_section = InkSection::Thinking;
+                return;
+            }
+            if (piece == "<|content_invoke_tool_json|>") {
+                ink_section = InkSection::Tool;
+                ink_tool_buf.clear();
+                return;
+            }
+            if (piece == "<|end_message|>") {
+                if (ink_section == InkSection::Tool && !ink_tool_buf.empty()) {
+                    auto parsed = parse_json(trim_ascii(ink_tool_buf));
+                    if (parsed && parsed.value().is_object()) {
+                        const auto* name = parsed.value().find("name");
+                        if (name && name->is_string() && !name->as_string().empty()) {
+                            ParsedToolCall tc;
+                            tc.name = name->as_string();
+                            const auto* args = parsed.value().find("args");
+                            if (!args) args = parsed.value().find("arguments");
+                            if (!args || args->is_null()) tc.arguments_json = "{}";
+                            else if (args->is_string()) tc.arguments_json = args->as_string();
+                            else tc.arguments_json = args->dump();
+                            emit_tool_call(tc);
+                        }
+                    }
+                    ink_tool_buf.clear();
+                }
+                ink_section = InkSection::Header;
+                return;
+            }
+            if (ink_section == InkSection::Text) emit_text(piece);
+            else if (ink_section == InkSection::Thinking) emit_reasoning(piece);
+            else if (ink_section == InkSection::Tool) ink_tool_buf += piece;
+            return;
+        }
 
         if (!req.stop_sequences.empty()) {
             accumulated_for_stop += piece;

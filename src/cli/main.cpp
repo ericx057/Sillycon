@@ -19,6 +19,7 @@
 #include "sillycon/model/gguf_loader.h"
 #include "sillycon/model/mlx_loader.h"
 #include "sillycon/runtime/engine.h"
+#include "sillycon/server/chat_backend.h"
 #include "sillycon/server/http_server.h"
 #include "sillycon/server/opencode_config.h"
 #include "run_cmd.h"
@@ -66,6 +67,19 @@ QuantMode parse_quant_arg(const std::string& s) {
     return QuantMode::FP16;
 }
 
+Result<void> validate_model_path(const std::string& model_path) {
+    if (model_path.empty()) return err("Missing required --model <path>");
+    std::error_code ec;
+    if (!std::filesystem::exists(model_path, ec)) {
+        std::string msg = "Model path does not exist: " + model_path;
+        if (std::filesystem::exists(model_path + ".crdownload", ec)) {
+            msg += " (found incomplete download: " + model_path + ".crdownload)";
+        }
+        return err(msg);
+    }
+    return ok();
+}
+
 int cmd_info(const std::string& model_dir) {
     auto dev = MetalDevice::create();
     if (!dev) {
@@ -78,6 +92,22 @@ int cmd_info(const std::string& model_dir) {
               << "Recommended Max Working Set: " << (info.recommended_max_working_set_bytes / (1024 * 1024)) << " MB\n"
               << "Max Threadgroup Memory: " << info.max_threadgroup_memory_bytes << " bytes\n";
     if (!model_dir.empty()) {
+        if (auto vp = validate_model_path(model_dir); !vp) {
+            std::cerr << "Error: " << vp.error().message << "\n";
+            return 1;
+        }
+        if (auto dinfo = DirectGgufBackend::inspect(model_dir)) {
+            const auto& d = dinfo.value();
+            std::cout << "Model Type: " << d.arch << " (direct Metal GGUF)\n"
+                      << "Layers: " << d.n_layer << ", Hidden: " << d.n_embd
+                      << ", FFN: " << d.n_ff << "\n"
+                      << "Heads: " << d.n_head << " Q / " << d.n_head_kv
+                      << " KV (head_dim=" << d.head_dim << ")\n";
+            if (d.n_expert > 0) {
+                std::cout << "MoE Experts: " << d.n_expert << " (active=" << d.n_expert_used << ")\n";
+            }
+            return 0;
+        }
         auto cfg = GgufLoader::is_gguf_path(model_dir)
             ? GgufLoader::load_config(model_dir)
             : MlxModelLoader::load_config(model_dir);
@@ -311,6 +341,37 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "generate") {
+        if (auto vp = validate_model_path(model_dir); !vp) {
+            std::cerr << "Error: " << vp.error().message << "\n";
+            return 1;
+        }
+        SamplingParams sp;
+        sp.max_tokens = max_tokens;
+        sp.enable_speculative = enable_spec;
+
+        if (draft_dir.empty() && DirectGgufBackend::inspect(model_dir).ok()) {
+            Inkling2Options iopts;
+            iopts.max_ctx = serve_ctx > 0 ? serve_ctx : 4096;
+            iopts.kv_cache = run_opts.kv_tq4 ? KvCacheType::TQ4 : KvCacheType::F16;
+            iopts.fit_policy = run_opts.best_fit ? FitPolicy::BestFit : FitPolicy::FirstFit;
+            auto backend = DirectGgufBackend::create(model_dir, iopts);
+            if (!backend) {
+                std::cerr << "Error: " << backend.error().message << "\n";
+                return 1;
+            }
+            auto res = backend.value()->generate(prompt, sp, [](const std::string& piece) {
+                std::cout << piece << std::flush;
+            });
+            std::cout << "\n";
+            if (!res) {
+                std::cerr << "Generation error: " << res.error().message << "\n";
+                return 1;
+            }
+            const auto& t = res.value().telemetry;
+            std::cerr << "[stats] prefill=" << t.prefill_tps() << " tok/s, decode=" << t.decode_tps() << " tok/s\n";
+            return 0;
+        }
+
         EngineConfig ecfg;
         ecfg.model_dir = model_dir;
         ecfg.draft_model_dir = draft_dir;
@@ -320,9 +381,6 @@ int main(int argc, char** argv) {
             std::cerr << "Error: " << eng.error().message << "\n";
             return 1;
         }
-        SamplingParams sp;
-        sp.max_tokens = max_tokens;
-        sp.enable_speculative = enable_spec;
         auto res = eng.value()->generate(prompt, sp, [](const std::string& piece) {
             std::cout << piece << std::flush;
         });
@@ -345,15 +403,25 @@ int main(int argc, char** argv) {
         ocfg.model_id = !model_name.empty() ? model_name : derive_model_id_from_path(model_dir);
         ocfg.context_limit = serve_ctx > 0 ? serve_ctx : 8192;
         if (!model_dir.empty()) {
-            auto mcfg = GgufLoader::is_gguf_path(model_dir)
-                ? GgufLoader::load_config(model_dir)
-                : MlxModelLoader::load_config(model_dir);
-            if (!mcfg) {
-                std::cerr << "Model error: " << mcfg.error().message << "\n";
+            if (auto vp = validate_model_path(model_dir); !vp) {
+                std::cerr << "Error: " << vp.error().message << "\n";
                 return 1;
             }
-            if (serve_ctx == 0 && mcfg.value().max_position_embeddings > 0) {
-                ocfg.context_limit = std::min<uint32_t>(mcfg.value().max_position_embeddings, 8192);
+            if (auto dinfo = DirectGgufBackend::inspect(model_dir)) {
+                if (serve_ctx == 0 && dinfo.value().context_length > 0) {
+                    ocfg.context_limit = std::min<uint32_t>(dinfo.value().context_length, 8192);
+                }
+            } else {
+                auto mcfg = GgufLoader::is_gguf_path(model_dir)
+                    ? GgufLoader::load_config(model_dir)
+                    : MlxModelLoader::load_config(model_dir);
+                if (!mcfg) {
+                    std::cerr << "Model error: " << mcfg.error().message << "\n";
+                    return 1;
+                }
+                if (serve_ctx == 0 && mcfg.value().max_position_embeddings > 0) {
+                    ocfg.context_limit = std::min<uint32_t>(mcfg.value().max_position_embeddings, 8192);
+                }
             }
         }
         ocfg.output_limit = std::min<uint32_t>(ocfg.context_limit / 2, 4096);
@@ -378,19 +446,50 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "serve") {
-        EngineConfig ecfg;
-        ecfg.model_dir = model_dir;
-        ecfg.draft_model_dir = draft_dir;
-        ecfg.kv_dtype = kv_fp8 ? DType::FP8_E4M3 : DType::FP16;
-        if (serve_ctx > 0) {
-            ecfg.kv_max_pages = std::max<uint32_t>(
-                16u, (serve_ctx + ecfg.kv_page_size - 1u) / ecfg.kv_page_size);
-        }
-        auto eng = InferenceEngine::create(ecfg);
-        if (!eng) {
-            std::cerr << "Error: " << eng.error().message << "\n";
+        if (auto vp = validate_model_path(model_dir); !vp) {
+            std::cerr << "Error: " << vp.error().message << "\n";
             return 1;
         }
+
+        std::unique_ptr<InferenceEngine> engine_owner;
+        std::unique_ptr<ChatBackend> backend;
+        uint32_t effective_ctx = 8192;
+
+        if (draft_dir.empty() && DirectGgufBackend::inspect(model_dir).ok()) {
+            Inkling2Options iopts;
+            iopts.max_ctx = serve_ctx > 0 ? serve_ctx : 8192;
+            iopts.kv_cache = run_opts.kv_tq4 ? KvCacheType::TQ4 : KvCacheType::F16;
+            iopts.fit_policy = run_opts.best_fit ? FitPolicy::BestFit : FitPolicy::FirstFit;
+            std::cout << "Loading direct Metal GGUF model (ctx=" << iopts.max_ctx
+                      << ", kv=" << (run_opts.kv_tq4 ? "tq4" : "f16") << ")...\n" << std::flush;
+            auto direct = DirectGgufBackend::create(model_dir, iopts);
+            if (!direct) {
+                std::cerr << "Error: " << direct.error().message << "\n";
+                return 1;
+            }
+            effective_ctx = direct.value()->context_limit();
+            backend = std::move(direct.value());
+        } else {
+            EngineConfig ecfg;
+            ecfg.model_dir = model_dir;
+            ecfg.draft_model_dir = draft_dir;
+            ecfg.kv_dtype = kv_fp8 ? DType::FP8_E4M3 : DType::FP16;
+            if (serve_ctx > 0) {
+                ecfg.kv_max_pages = std::max<uint32_t>(
+                    16u, (serve_ctx + ecfg.kv_page_size - 1u) / ecfg.kv_page_size);
+            }
+            auto eng = InferenceEngine::create(ecfg);
+            if (!eng) {
+                std::cerr << "Error: " << eng.error().message << "\n";
+                return 1;
+            }
+            uint32_t kv_ctx = ecfg.kv_max_pages * ecfg.kv_page_size;
+            uint32_t model_ctx = eng.value()->model_config().max_position_embeddings;
+            effective_ctx = model_ctx > 0 ? std::min(kv_ctx, model_ctx) : kv_ctx;
+            engine_owner = std::move(eng.value());
+            backend = std::make_unique<EngineChatBackend>(*engine_owner, effective_ctx);
+        }
+
         const std::string resolved_model_name =
             !model_name.empty() ? model_name : derive_model_id_from_path(model_dir);
         HttpServerConfig hcfg;
@@ -406,13 +505,11 @@ int main(int argc, char** argv) {
         }
 
         if (!target_oc_path.empty()) {
-            uint32_t kv_ctx = ecfg.kv_max_pages * ecfg.kv_page_size;
-            uint32_t model_ctx = eng.value()->model_config().max_position_embeddings;
             OpenCodeConfigOptions ocfg;
             ocfg.host = host;
             ocfg.port = port;
             ocfg.model_id = resolved_model_name;
-            ocfg.context_limit = model_ctx > 0 ? std::min(kv_ctx, model_ctx) : kv_ctx;
+            ocfg.context_limit = effective_ctx;
             ocfg.output_limit = std::min<uint32_t>(ocfg.context_limit / 2, 4096);
             if (ocfg.output_limit == 0) ocfg.output_limit = 1024;
 
@@ -426,9 +523,10 @@ int main(int argc, char** argv) {
                       << "Launch OpenCode with: opencode --model sillycon/" << resolved_model_name << "\n";
         }
 
-        LocalHttpServer server(*eng.value(), hcfg);
+        LocalHttpServer server(*backend, hcfg);
         std::cout << "Sillycon listening on http://" << host << ":" << port
-                  << " (model: " << resolved_model_name << ")\n";
+                  << " (model: " << resolved_model_name
+                  << ", arch: " << backend->architecture() << ")\n" << std::flush;
         auto r = server.start();
         if (!r) {
             std::cerr << "Server error: " << r.error().message << "\n";

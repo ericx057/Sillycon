@@ -46,6 +46,7 @@ struct GgufTensor {
 
 struct GgufValue {
     std::vector<double> nums;
+    std::vector<std::string> strs;
     std::string str;
     bool is_array = false;
 };
@@ -65,6 +66,7 @@ public:
     Result<const GgufTensor*> tensor(const std::string& name) const;
     Result<double> num(const std::string& key) const;
     Result<std::vector<double>> arr(const std::string& key) const;
+    Result<std::vector<std::string>> str_arr(const std::string& key) const;
     Result<std::string> str(const std::string& key) const;
     [[nodiscard]] bool has(const std::string& key) const { return kv_.count(key) != 0; }
 
