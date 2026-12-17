@@ -16,6 +16,7 @@
 
 #include "sillycon/model/gguf_file.h"
 
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -113,12 +114,32 @@ Result<GgufValue> read_value(Cursor& c, uint32_t t, bool keep_str_array) {
         return out;
     }
     out.nums.reserve(n.value());
+    if (et.value() == 10) out.u64s.reserve(n.value());
     for (uint64_t i = 0; i < n.value(); ++i) {
-        auto v = read_scalar(c, et.value());
-        if (!v) return v.error();
-        out.nums.push_back(v.value());
+        if (et.value() == 10) {
+            auto v = c.read<uint64_t>();
+            if (!v) return v.error();
+            out.u64s.push_back(v.value());
+            out.nums.push_back(double(v.value()));
+        } else {
+            auto v = read_scalar(c, et.value());
+            if (!v) return v.error();
+            out.nums.push_back(v.value());
+        }
     }
     return out;
+}
+
+std::string derive_split_path(const std::string& path0, uint32_t split_idx, uint32_t split_count) {
+    char suffix[32];
+    std::snprintf(suffix, sizeof(suffix), "-%05u-of-%05u.gguf", split_idx + 1, split_count);
+    char suffix0[32];
+    std::snprintf(suffix0, sizeof(suffix0), "-00001-of-%05u.gguf", split_count);
+    const std::string s0(suffix0);
+    if (path0.size() >= s0.size() && path0.compare(path0.size() - s0.size(), s0.size(), s0) == 0) {
+        return path0.substr(0, path0.size() - s0.size()) + suffix;
+    }
+    return {};
 }
 
 }  // namespace
@@ -131,9 +152,33 @@ Result<uint64_t> ggml_tensor_bytes(GgmlType type, uint64_t n) {
         case GgmlType::Q8_0:
             if (n % 32) return err("Q8_0 tensor not a multiple of 32");
             return n / 32 * 34;
+        case GgmlType::Q4_K:
+            if (n % 256) return err("Q4_K tensor not a multiple of 256");
+            return n / 256 * 144;
         case GgmlType::Q5_K:
             if (n % 256) return err("Q5_K tensor not a multiple of 256");
             return n / 256 * 176;
+        case GgmlType::Q6_K:
+            if (n % 256) return err("Q6_K tensor not a multiple of 256");
+            return n / 256 * 210;
+        case GgmlType::IQ2_XS:
+            if (n % 256) return err("IQ2_XS tensor not a multiple of 256");
+            return n / 256 * 74;
+        case GgmlType::IQ3_XXS:
+            if (n % 256) return err("IQ3_XXS tensor not a multiple of 256");
+            return n / 256 * 98;
+        case GgmlType::IQ4_NL:
+            if (n % 32) return err("IQ4_NL tensor not a multiple of 32");
+            return n / 32 * 18;
+        case GgmlType::IQ3_S:
+            if (n % 256) return err("IQ3_S tensor not a multiple of 256");
+            return n / 256 * 110;
+        case GgmlType::IQ2_S:
+            if (n % 256) return err("IQ2_S tensor not a multiple of 256");
+            return n / 256 * 82;
+        case GgmlType::IQ4_XS:
+            if (n % 256) return err("IQ4_XS tensor not a multiple of 256");
+            return n / 256 * 136;
         case GgmlType::MXFP4:
             if (n % 32) return err("MXFP4 tensor not a multiple of 32");
             return n / 32 * 17;
@@ -145,7 +190,10 @@ Result<uint64_t> ggml_tensor_bytes(GgmlType type, uint64_t n) {
 }
 
 GgufFile::~GgufFile() {
-    if (map_) munmap(map_, size_);
+    for (const auto& s : splits_) {
+        if (s.map) munmap(s.map, s.size);
+        if (s.fd >= 0) ::close(s.fd);
+    }
 }
 
 void GgufFile::release_metadata() {
@@ -170,6 +218,7 @@ Result<std::unique_ptr<GgufFile>> GgufFile::open(const std::string& path, bool l
     auto f = std::unique_ptr<GgufFile>(new GgufFile());
     f->map_ = m;
     f->size_ = size_t(st.st_size);
+    f->splits_.push_back({m, size_t(st.st_size), -1});
 
     Cursor c(f->data(), f->size_);
     auto magic = c.read<uint32_t>();
@@ -240,10 +289,92 @@ Result<std::unique_ptr<GgufFile>> GgufFile::open(const std::string& path, bool l
     const uint64_t data_start = (c.pos() + alignment - 1) / alignment * alignment;
     for (auto& info : infos) {
         info.file_offset += data_start;
+        info.split_index = 0;
         if (info.file_offset + info.size_bytes > f->size_) {
             return err("tensor extends past end of file (incomplete download?): " + info.name);
         }
         f->tensors_[info.name] = std::move(info);
+    }
+
+    if (f->has("split.count")) {
+        auto sc = f->num("split.count");
+        auto sno = f->has("split.no") ? f->num("split.no") : Result<double>(0.0);
+        if (sc && sc.value() > 1.0 && sno && sno.value() == 0.0) {
+            const uint32_t n_splits = uint32_t(sc.value());
+            for (uint32_t s = 1; s < n_splits; ++s) {
+                const std::string spath = derive_split_path(path, s, n_splits);
+                if (spath.empty()) return err("cannot derive split GGUF path from " + path);
+                int sfd = ::open(spath.c_str(), O_RDONLY);
+                if (sfd < 0) return err("cannot open split GGUF file: " + spath);
+                struct stat sst {};
+                if (fstat(sfd, &sst) != 0 || sst.st_size < 32) {
+                    ::close(sfd);
+                    return err("cannot stat split GGUF file: " + spath);
+                }
+                void* sm = mmap(nullptr, size_t(sst.st_size), PROT_READ, MAP_SHARED, sfd, 0);
+                if (sm == MAP_FAILED) {
+                    ::close(sfd);
+                    return err("mmap failed: " + spath);
+                }
+                f->splits_.push_back({sm, size_t(sst.st_size), sfd});
+
+                Cursor sc_cur(static_cast<const uint8_t*>(sm), size_t(sst.st_size));
+                auto smagic = sc_cur.read<uint32_t>();
+                auto sver = sc_cur.read<uint32_t>();
+                auto snt = sc_cur.read<uint64_t>();
+                auto snkv = sc_cur.read<uint64_t>();
+                if (!smagic || !sver || !snt || !snkv || smagic.value() != kGgufMagic) {
+                    return err("invalid split GGUF header: " + spath);
+                }
+                uint64_t salign = 32;
+                for (uint64_t ki = 0; ki < snkv.value(); ++ki) {
+                    auto k = sc_cur.read_string();
+                    auto kt = sc_cur.read<uint32_t>();
+                    if (!k || !kt) return err("truncated split GGUF KV: " + spath);
+                    auto kv = read_value(sc_cur, kt.value(), false);
+                    if (!kv) return kv.error();
+                    if (k.value() == "general.alignment" && !kv.value().nums.empty() && kv.value().nums[0] > 0) {
+                        salign = uint64_t(kv.value().nums[0]);
+                    }
+                }
+                std::vector<GgufTensor> sinfos;
+                sinfos.reserve(snt.value());
+                for (uint64_t ti = 0; ti < snt.value(); ++ti) {
+                    GgufTensor sinfo;
+                    auto name = sc_cur.read_string();
+                    auto nd = sc_cur.read<uint32_t>();
+                    if (!name || !nd || nd.value() == 0 || nd.value() > kMaxDims) {
+                        return err("truncated split GGUF tensor info: " + spath);
+                    }
+                    sinfo.name = std::move(name.value());
+                    uint64_t n_el = 1;
+                    for (uint32_t d = 0; d < nd.value(); ++d) {
+                        auto dim = sc_cur.read<uint64_t>();
+                        if (!dim) return dim.error();
+                        sinfo.dims.push_back(dim.value());
+                        n_el *= dim.value();
+                    }
+                    auto type = sc_cur.read<uint32_t>();
+                    auto off = sc_cur.read<uint64_t>();
+                    if (!type || !off) return err("truncated split GGUF tensor info: " + spath);
+                    sinfo.type = GgmlType(type.value());
+                    auto bytes = ggml_tensor_bytes(sinfo.type, n_el);
+                    if (!bytes) return err(sinfo.name + ": " + bytes.error().message);
+                    sinfo.size_bytes = bytes.value();
+                    sinfo.file_offset = off.value();
+                    sinfo.split_index = s;
+                    sinfos.push_back(std::move(sinfo));
+                }
+                const uint64_t sdata_start = (sc_cur.pos() + salign - 1) / salign * salign;
+                for (auto& sinfo : sinfos) {
+                    sinfo.file_offset += sdata_start;
+                    if (sinfo.file_offset + sinfo.size_bytes > size_t(sst.st_size)) {
+                        return err("split tensor extends past end of file: " + sinfo.name);
+                    }
+                    f->tensors_[sinfo.name] = std::move(sinfo);
+                }
+            }
+        }
     }
     return f;
 }
@@ -264,6 +395,16 @@ Result<std::vector<double>> GgufFile::arr(const std::string& key) const {
     auto it = kv_.find(key);
     if (it == kv_.end() || !it->second.is_array) return err("missing array key " + key);
     return it->second.nums;
+}
+
+Result<std::vector<uint64_t>> GgufFile::u64_arr(const std::string& key) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end() || !it->second.is_array) return err("missing array key " + key);
+    if (!it->second.u64s.empty()) return it->second.u64s;
+    std::vector<uint64_t> out;
+    out.reserve(it->second.nums.size());
+    for (double v : it->second.nums) out.push_back(uint64_t(v));
+    return out;
 }
 
 Result<std::vector<std::string>> GgufFile::str_arr(const std::string& key) const {

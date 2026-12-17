@@ -19,6 +19,7 @@
 #include "sillycon/model/decoder.h"
 #include "sillycon/model/gguf_file.h"
 #include "sillycon/model/inkling2.h"
+#include "sillycon/model/qwen4exp.h"
 
 #include <algorithm>
 #include <chrono>
@@ -101,13 +102,16 @@ int run_model(const RunOptions& o) {
         if (!o.serial_prefill) {
             std::vector<double> times;
             for (uint32_t rep = 0; rep < o.prefill_reps; ++rep) {
+                const auto pt0 = std::chrono::steady_clock::now();
                 auto s = r.prefill(ids.value(), 0, lp);
                 if (!s) {
                     std::cerr << "Error: " << s.error().message << "\n";
                     return 1;
                 }
+                const double pms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - pt0).count();
                 next = s.value();
-                times.push_back(r.last_timing().wall_ms);
+                times.push_back(pms);
             }
             std::sort(times.begin(), times.end());
             pos = uint32_t(ids.value().size());
@@ -129,7 +133,29 @@ int run_model(const RunOptions& o) {
 
     std::vector<uint32_t> out{next};
     double decode_ms = 0, decode_gpu_ms = 0;
-    for (uint32_t g = 1; g < o.gen; ++g) {
+    for (uint32_t g = 1; g < o.gen; ) {
+        if constexpr (std::is_same_v<Runner, Qwen4ExpRunner>) {
+            static const bool no_mtp = (std::getenv("SILLYCON_NO_MTP") != nullptr);
+            if (!logit_file && !no_mtp && r.has_mtp() && g + 1 < o.gen) {
+                const auto mt0 = std::chrono::steady_clock::now();
+                auto ms = r.step_mtp_greedy(next, pos);
+                if (!ms) {
+                    std::cerr << "Error: " << ms.error().message << "\n";
+                    return 1;
+                }
+                const double wms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - mt0).count();
+                decode_ms += wms;
+                decode_gpu_ms += r.last_timing().gpu_ms;
+                for (uint32_t tok : ms.value()) {
+                    ++pos;
+                    next = tok;
+                    out.push_back(next);
+                    if (++g >= o.gen) break;
+                }
+                continue;
+            }
+        }
         auto s = r.step(next, pos, lp);
         ++pos;
         if (!s) {
@@ -141,6 +167,7 @@ int run_model(const RunOptions& o) {
         decode_gpu_ms += r.last_timing().gpu_ms;
         next = s.value();
         out.push_back(next);
+        ++g;
     }
     logit_file.reset();
 
@@ -169,6 +196,7 @@ int cmd_run(const RunOptions& o) {
         return 1;
     }
     f.value().reset();
+    if (Qwen4ExpConfig::supports(arch.value())) return run_model<Qwen4ExpRunner>(o);
     if (DecoderConfig::supports(arch.value())) return run_model<DecoderRunner>(o);
     return run_model<Inkling2Runner>(o);
 }

@@ -43,6 +43,7 @@ inline void gemv_store(constant GemvDesc& d, uint mat, uint row, float s, float 
     float v = s * scale;
     if (d.bias) v += d.bias[ulong(mat) * d.bias_stride + row];
     if (d.out_scale != 0.0f) v *= d.out_scale;
+    if (d.glu_op == 3u && row < uint(d.glu_alpha)) v = v / (1.0f + exp(-v));
     device float* y = d.y + ulong(mat) * d.y_stride + row;
     *y = d.accumulate ? *y + v : v;
 }
@@ -80,6 +81,10 @@ kernel void k_gemv(constant GemvArgs& a [[buffer(0)]],
     if (row0 >= d.rows) return;
     const uint n_rows = min(R, d.rows - row0);
 
+    const bool use_half = (FC_WTYPE == W_NVFP4 || FC_WTYPE == W_Q4_K ||
+                           FC_WTYPE == W_Q5_K || FC_WTYPE == W_Q6_K || FC_WTYPE == W_IQ2_XS ||
+                           FC_WTYPE == W_IQ2_S || FC_WTYPE == W_IQ3_XXS || FC_WTYPE == W_IQ3_S ||
+                           FC_WTYPE == W_IQ4_NL || FC_WTYPE == W_IQ4_XS);
     const uint w_index = d.ids ? uint(d.ids[mat]) : mat;
     const ulong rb = row_bytes(FC_WTYPE, d.cols);
     device const uchar* w = d.w + ulong(w_index) * d.mat_stride + ulong(row0) * rb;
@@ -87,30 +92,29 @@ kernel void k_gemv(constant GemvArgs& a [[buffer(0)]],
     device const float4* x = (device const float4*)(d.x + ulong(mat) * d.x_stride);
     const uint unit = unit_elems(FC_WTYPE);
     const uint n_units = d.cols / unit;
-
     float acc[GEMV_MAX_R] = {0.0f};
-    if (FC_WTYPE == W_NVFP4) {
+    if (use_half) {
         if (n_rows == R) {
             for (uint u = li; u < n_units; u += lpr) {
                 half4 xh[8];
                 #pragma unroll
-                for (uint i = 0; i < 8; ++i) xh[i] = half4(x[u * 8 + i]);
+                for (uint i = 0; i < unit / 4; ++i) xh[i] = half4(x[u * (unit / 4) + i]);
                 #pragma unroll
                 for (uint r = 0; r < FC_ROWS; ++r) {
                     device const uchar* wr = r < R ? w + r * rb : wu + (r - R) * rb;
-                    acc[r] += dot_unit_nvfp4_h(wr, u, xh);
+                    acc[r] += dot_unit_half(FC_WTYPE, wr, u, xh);
                 }
             }
         } else {
             for (uint u = li; u < n_units; u += lpr) {
                 half4 xh[8];
                 #pragma unroll
-                for (uint i = 0; i < 8; ++i) xh[i] = half4(x[u * 8 + i]);
+                for (uint i = 0; i < unit / 4; ++i) xh[i] = half4(x[u * (unit / 4) + i]);
                 #pragma unroll
                 for (uint r = 0; r < FC_ROWS; ++r) {
                     const uint rr = r < R ? r : r - R;
                     device const uchar* wr = r < R ? w + r * rb : wu + rr * rb;
-                    if (rr < n_rows) acc[r] += dot_unit_nvfp4_h(wr, u, xh);
+                    if (rr < n_rows) acc[r] += dot_unit_half(FC_WTYPE, wr, u, xh);
                 }
             }
         }
@@ -171,6 +175,474 @@ kernel void k_gemv(constant GemvArgs& a [[buffer(0)]],
         float s = 0.0f;
         for (uint k = 0; k < lpr / 32; ++k) s += partial[sg0 + k][li];
         gemv_store(d, mat, row0 + li, s, scale);
+    }
+}
+
+kernel void k_gemv_dedup(constant GemvArgs& a [[buffer(0)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint nt [[threads_per_threadgroup]]) {
+    uint di = 0;
+    while (di + 1 < a.n_desc && tg >= a.d[di + 1].tile0) ++di;
+    constant GemvDesc& d = a.d[di];
+    const bool glu = d.w_up != nullptr;
+    const uint R = glu ? FC_ROWS / 2 : FC_ROWS;
+    const uint lpr = d.lanes_per_row;
+    const uint tid = sg * 32 + lane;
+    const uint rows_per_tile = (nt / lpr) * R;
+    const uint tiles_per_mat = (d.rows + rows_per_tile - 1) / rows_per_tile;
+    const uint local = tg - d.tile0;
+    const uint mat = local / tiles_per_mat;
+    const uint li = tid % lpr;
+    const uint row0 = (local % tiles_per_mat) * rows_per_tile + (tid / lpr) * R;
+    if (row0 >= d.rows) return;
+    const uint n_rows = min(R, d.rows - row0);
+
+    const uint w_index = uint(d.ids[mat]);
+    const uint dedup_k = d.bias_stride & 0xFFu;
+    const bool dedup_xpm = ((d.bias_stride >> 8) & 1u) != 0u;
+    int partner = -1;
+    if (mat >= dedup_k) {
+        for (uint j = 0; j < dedup_k; ++j) {
+            if (uint(d.ids[j]) == w_index) return;
+        }
+    } else {
+        for (uint j = dedup_k; j < 2 * dedup_k; ++j) {
+            if (uint(d.ids[j]) == w_index) { partner = int(j); break; }
+        }
+    }
+
+    const ulong rb = row_bytes(FC_WTYPE, d.cols);
+    device const uchar* w = d.w + ulong(w_index) * d.mat_stride + ulong(row0) * rb;
+    device const uchar* wu = glu ? d.w_up + ulong(w_index) * d.mat_stride + ulong(row0) * rb : w;
+    const ulong x_off = dedup_xpm ? ulong(mat) * d.x_stride : (mat >= dedup_k ? ulong(d.x_stride) : 0ul);
+    device const float4* x = (device const float4*)(d.x + x_off);
+    const uint unit = unit_elems(FC_WTYPE);
+    const uint n_units = d.cols / unit;
+    const bool use_half = (FC_WTYPE == W_NVFP4 || FC_WTYPE == W_Q4_K ||
+                           FC_WTYPE == W_Q5_K || FC_WTYPE == W_Q6_K || FC_WTYPE == W_IQ2_XS ||
+                           FC_WTYPE == W_IQ2_S || FC_WTYPE == W_IQ3_XXS || FC_WTYPE == W_IQ3_S ||
+                           FC_WTYPE == W_IQ4_NL || FC_WTYPE == W_IQ4_XS);
+    const float scale = d.mat_scale ? d.mat_scale[w_index] : 1.0f;
+
+    if (partner >= 0) {
+        const ulong xp_off = dedup_xpm ? ulong(partner) * d.x_stride : ulong(d.x_stride);
+        device const float4* xp = (device const float4*)(d.x + xp_off);
+        float acc0[GEMV_MAX_R] = {0.0f};
+        float acc1[GEMV_MAX_R] = {0.0f};
+        if (use_half) {
+            const bool need_sx = (FC_WTYPE == W_Q4_K || FC_WTYPE == W_Q5_K);
+            if (n_rows == R) {
+                for (uint u = li; u < n_units; u += lpr) {
+                    half4 xh0[8], xh1[8];
+                    float sx0 = 0.0f, sx1 = 0.0f;
+                    #pragma unroll
+                    for (uint i = 0; i < unit / 4; ++i) {
+                        const half4 v0 = half4(x[u * (unit / 4) + i]);
+                        const half4 v1 = half4(xp[u * (unit / 4) + i]);
+                        xh0[i] = v0;
+                        xh1[i] = v1;
+                        if (need_sx) {
+                            sx0 += float(v0.x + v0.y + v0.z + v0.w);
+                            sx1 += float(v1.x + v1.y + v1.z + v1.w);
+                        }
+                    }
+                    #pragma unroll
+                    for (uint r = 0; r < FC_ROWS; ++r) {
+                        device const uchar* wr = r < R ? w + r * rb : wu + (r - R) * rb;
+                        dot_unit_half2(FC_WTYPE, wr, u, xh0, xh1, sx0, sx1, acc0[r], acc1[r]);
+                    }
+                }
+            } else {
+                for (uint u = li; u < n_units; u += lpr) {
+                    half4 xh0[8], xh1[8];
+                    float sx0 = 0.0f, sx1 = 0.0f;
+                    #pragma unroll
+                    for (uint i = 0; i < unit / 4; ++i) {
+                        const half4 v0 = half4(x[u * (unit / 4) + i]);
+                        const half4 v1 = half4(xp[u * (unit / 4) + i]);
+                        xh0[i] = v0;
+                        xh1[i] = v1;
+                        if (need_sx) {
+                            sx0 += float(v0.x + v0.y + v0.z + v0.w);
+                            sx1 += float(v1.x + v1.y + v1.z + v1.w);
+                        }
+                    }
+                    #pragma unroll
+                    for (uint r = 0; r < FC_ROWS; ++r) {
+                        const uint rr = r < R ? r : r - R;
+                        device const uchar* wr = r < R ? w + r * rb : wu + rr * rb;
+                        if (rr < n_rows) dot_unit_half2(FC_WTYPE, wr, u, xh0, xh1, sx0, sx1, acc0[r], acc1[r]);
+                    }
+                }
+            }
+        } else {
+            for (uint u = li; u < n_units; u += lpr) {
+                float4 xf0[8], xf1[8];
+                #pragma unroll
+                for (uint i = 0; i < unit / 4; ++i) {
+                    xf0[i] = x[u * (unit / 4) + i];
+                    xf1[i] = xp[u * (unit / 4) + i];
+                }
+                #pragma unroll
+                for (uint r = 0; r < FC_ROWS; ++r) {
+                    const uint rr = r < R ? r : r - R;
+                    device const uchar* wr = r < R ? w + r * rb : wu + rr * rb;
+                    if (rr < n_rows) dot_unit_f2(FC_WTYPE, wr, u, xf0, xf1, acc0[r], acc1[r]);
+                }
+            }
+        }
+        #pragma unroll
+        for (uint r = 0; r < FC_ROWS; ++r) {
+            if (lpr == 32) {
+                acc0[r] = simd_sum(acc0[r]);
+                acc1[r] = simd_sum(acc1[r]);
+            } else {
+                for (uint off = lpr / 2; off > 0; off >>= 1) {
+                    acc0[r] += simd_shuffle_xor(acc0[r], ushort(off));
+                    acc1[r] += simd_shuffle_xor(acc1[r], ushort(off));
+                }
+            }
+        }
+        if (li != 0) return;
+        if (glu) {
+            for (uint r = 0; r < n_rows; ++r) {
+                gemv_store(d, mat, row0 + r, glu_apply(d.glu_op, acc0[r] * scale, acc0[r + R] * scale, d.glu_alpha, d.glu_beta), 1.0f);
+                gemv_store(d, uint(partner), row0 + r, glu_apply(d.glu_op, acc1[r] * scale, acc1[r + R] * scale, d.glu_alpha, d.glu_beta), 1.0f);
+            }
+        } else {
+            for (uint r = 0; r < n_rows; ++r) {
+                gemv_store(d, mat, row0 + r, acc0[r], scale);
+                gemv_store(d, uint(partner), row0 + r, acc1[r], scale);
+            }
+        }
+        return;
+    }
+
+    float acc[GEMV_MAX_R] = {0.0f};
+    if (use_half) {
+        if (n_rows == R) {
+            for (uint u = li; u < n_units; u += lpr) {
+                half4 xh[8];
+                #pragma unroll
+                for (uint i = 0; i < unit / 4; ++i) xh[i] = half4(x[u * (unit / 4) + i]);
+                #pragma unroll
+                for (uint r = 0; r < FC_ROWS; ++r) {
+                    device const uchar* wr = r < R ? w + r * rb : wu + (r - R) * rb;
+                    acc[r] += dot_unit_half(FC_WTYPE, wr, u, xh);
+                }
+            }
+        } else {
+            for (uint u = li; u < n_units; u += lpr) {
+                half4 xh[8];
+                #pragma unroll
+                for (uint i = 0; i < unit / 4; ++i) xh[i] = half4(x[u * (unit / 4) + i]);
+                #pragma unroll
+                for (uint r = 0; r < FC_ROWS; ++r) {
+                    const uint rr = r < R ? r : r - R;
+                    device const uchar* wr = r < R ? w + r * rb : wu + rr * rb;
+                    if (rr < n_rows) acc[r] += dot_unit_half(FC_WTYPE, wr, u, xh);
+                }
+            }
+        }
+    } else {
+        for (uint u = li; u < n_units; u += lpr) {
+            float4 xv[8];
+            #pragma unroll
+            for (uint i = 0; i < unit / 4; ++i) xv[i] = x[u * (unit / 4) + i];
+            #pragma unroll
+            for (uint r = 0; r < FC_ROWS; ++r) {
+                const uint rr = r < R ? r : r - R;
+                device const uchar* wr = r < R ? w + r * rb : wu + rr * rb;
+                if (rr < n_rows) acc[r] += dot_unit(FC_WTYPE, wr, u, xv);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < FC_ROWS; ++r) {
+        if (lpr == 32) {
+            acc[r] = simd_sum(acc[r]);
+        } else {
+            for (uint off = lpr / 2; off > 0; off >>= 1) acc[r] += simd_shuffle_xor(acc[r], ushort(off));
+        }
+    }
+    if (li != 0) return;
+    if (glu) {
+        for (uint r = 0; r < n_rows; ++r) {
+            gemv_store(d, mat, row0 + r, glu_apply(d.glu_op, acc[r] * scale, acc[r + R] * scale, d.glu_alpha, d.glu_beta), 1.0f);
+        }
+    } else {
+        for (uint r = 0; r < n_rows; ++r) gemv_store(d, mat, row0 + r, acc[r], scale);
+    }
+}
+
+kernel void k_gemv2(constant GemvArgs& a [[buffer(0)]],
+                    uint tg [[threadgroup_position_in_grid]],
+                    uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]],
+                    uint nt [[threads_per_threadgroup]]) {
+    threadgroup float partial0[GEMV_SG][4];
+    threadgroup float partial1[GEMV_SG][4];
+    uint di = 0;
+    while (di + 1 < a.n_desc && tg >= a.d[di + 1].tile0) ++di;
+    constant GemvDesc& d = a.d[di];
+    const uint R = max(1u, FC_ROWS / 2);
+    const uint lpr = d.lanes_per_row;
+    const uint tid = sg * 32 + lane;
+    const uint rows_per_tile = (nt / lpr) * R;
+    const uint local = tg - d.tile0;
+    const uint li = tid % lpr;
+    const uint row0 = local * rows_per_tile + (tid / lpr) * R;
+    if (row0 >= d.rows) return;
+    const uint n_rows = min(R, d.rows - row0);
+
+    const ulong rb = row_bytes(FC_WTYPE, d.cols);
+    device const uchar* w = d.w + ulong(row0) * rb;
+    device const float4* x0 = (device const float4*)d.x;
+    device const float4* x1 = (device const float4*)(d.x + d.x_stride);
+    const uint unit = unit_elems(FC_WTYPE);
+    const uint n_units = d.cols / unit;
+
+    const bool use_half = (FC_WTYPE == W_NVFP4 || FC_WTYPE == W_Q4_K ||
+                           FC_WTYPE == W_Q5_K || FC_WTYPE == W_Q6_K || FC_WTYPE == W_IQ2_XS ||
+                           FC_WTYPE == W_IQ2_S || FC_WTYPE == W_IQ3_XXS || FC_WTYPE == W_IQ3_S ||
+                           FC_WTYPE == W_IQ4_NL || FC_WTYPE == W_IQ4_XS);
+    float acc0[4] = {0.0f};
+    float acc1[4] = {0.0f};
+    if (use_half) {
+        const bool need_sx = (FC_WTYPE == W_Q4_K || FC_WTYPE == W_Q5_K);
+        if (n_rows == R) {
+            for (uint u = li; u < n_units; u += lpr) {
+                half4 xh0[8], xh1[8];
+                float sx0 = 0.0f, sx1 = 0.0f;
+                #pragma unroll
+                for (uint i = 0; i < unit / 4; ++i) {
+                    const half4 v0 = half4(x0[u * (unit / 4) + i]);
+                    const half4 v1 = half4(x1[u * (unit / 4) + i]);
+                    xh0[i] = v0;
+                    xh1[i] = v1;
+                    if (need_sx) {
+                        sx0 += float(v0.x + v0.y + v0.z + v0.w);
+                        sx1 += float(v1.x + v1.y + v1.z + v1.w);
+                    }
+                }
+                #pragma unroll
+                for (uint r = 0; r < R; ++r) {
+                    dot_unit_half2(FC_WTYPE, w + r * rb, u, xh0, xh1, sx0, sx1, acc0[r], acc1[r]);
+                }
+            }
+        } else {
+            for (uint u = li; u < n_units; u += lpr) {
+                half4 xh0[8], xh1[8];
+                float sx0 = 0.0f, sx1 = 0.0f;
+                #pragma unroll
+                for (uint i = 0; i < unit / 4; ++i) {
+                    const half4 v0 = half4(x0[u * (unit / 4) + i]);
+                    const half4 v1 = half4(x1[u * (unit / 4) + i]);
+                    xh0[i] = v0;
+                    xh1[i] = v1;
+                    if (need_sx) {
+                        sx0 += float(v0.x + v0.y + v0.z + v0.w);
+                        sx1 += float(v1.x + v1.y + v1.z + v1.w);
+                    }
+                }
+                #pragma unroll
+                for (uint r = 0; r < R; ++r) {
+                    if (r < n_rows) dot_unit_half2(FC_WTYPE, w + r * rb, u, xh0, xh1, sx0, sx1, acc0[r], acc1[r]);
+                }
+            }
+        }
+    } else {
+        if (n_rows == R) {
+            for (uint u = li; u < n_units; u += lpr) {
+                float4 xv0[8], xv1[8];
+                #pragma unroll
+                for (uint i = 0; i < unit / 4; ++i) {
+                    xv0[i] = x0[u * (unit / 4) + i];
+                    xv1[i] = x1[u * (unit / 4) + i];
+                }
+                #pragma unroll
+                for (uint r = 0; r < R; ++r) {
+                    dot_unit_f2(FC_WTYPE, w + r * rb, u, xv0, xv1, acc0[r], acc1[r]);
+                }
+            }
+        } else {
+            for (uint u = li; u < n_units; u += lpr) {
+                float4 xv0[8], xv1[8];
+                #pragma unroll
+                for (uint i = 0; i < unit / 4; ++i) {
+                    xv0[i] = x0[u * (unit / 4) + i];
+                    xv1[i] = x1[u * (unit / 4) + i];
+                }
+                #pragma unroll
+                for (uint r = 0; r < R; ++r) {
+                    if (r < n_rows) dot_unit_f2(FC_WTYPE, w + r * rb, u, xv0, xv1, acc0[r], acc1[r]);
+                }
+            }
+        }
+    }
+    const float scale = d.mat_scale ? d.mat_scale[0] : 1.0f;
+    if (lpr <= 32) {
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+            if (lpr == 32) {
+                acc0[r] = simd_sum(acc0[r]);
+                acc1[r] = simd_sum(acc1[r]);
+            } else {
+                for (uint off = lpr / 2; off > 0; off >>= 1) {
+                    acc0[r] += simd_shuffle_xor(acc0[r], ushort(off));
+                    acc1[r] += simd_shuffle_xor(acc1[r], ushort(off));
+                }
+            }
+        }
+        if (li != 0) return;
+        for (uint r = 0; r < n_rows; ++r) {
+            gemv_store(d, 0, row0 + r, acc0[r], scale);
+            gemv_store(d, 1, row0 + r, acc1[r], scale);
+        }
+        return;
+    }
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+        const float s0 = simd_sum(acc0[r]);
+        const float s1 = simd_sum(acc1[r]);
+        if (lane == 0) {
+            partial0[sg][r] = s0;
+            partial1[sg][r] = s1;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (li < n_rows) {
+        const uint sg0 = (tid / lpr) * (lpr / 32);
+        float s0 = 0.0f, s1 = 0.0f;
+        for (uint k = 0; k < lpr / 32; ++k) {
+            s0 += partial0[sg0 + k][li];
+            s1 += partial1[sg0 + k][li];
+        }
+        gemv_store(d, 0, row0 + li, s0, scale);
+        gemv_store(d, 1, row0 + li, s1, scale);
+    }
+}
+
+kernel void k_gemv3(constant GemvArgs& a [[buffer(0)]],
+                    uint tg [[threadgroup_position_in_grid]],
+                    uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]],
+                    uint nt [[threads_per_threadgroup]]) {
+    threadgroup float partial0[GEMV_SG][GEMV_MAX_R];
+    threadgroup float partial1[GEMV_SG][GEMV_MAX_R];
+    threadgroup float partial2[GEMV_SG][GEMV_MAX_R];
+    uint di = 0;
+    while (di + 1 < a.n_desc && tg >= a.d[di + 1].tile0) ++di;
+    constant GemvDesc& d = a.d[di];
+    const uint R = max(1u, FC_ROWS / 2);
+    const uint lpr = d.lanes_per_row;
+    const uint tid = sg * 32 + lane;
+    const uint rows_per_tile = (nt / lpr) * R;
+    const uint local = tg - d.tile0;
+    const uint li = tid % lpr;
+    const uint row0 = local * rows_per_tile + (tid / lpr) * R;
+    if (row0 >= d.rows) return;
+    const uint n_rows = min(R, d.rows - row0);
+
+    const ulong rb = row_bytes(FC_WTYPE, d.cols);
+    device const uchar* w = d.w + ulong(row0) * rb;
+    device const float4* x0 = (device const float4*)d.x;
+    device const float4* x1 = (device const float4*)(d.x + d.x_stride);
+    device const float4* x2 = (device const float4*)(d.x + 2 * d.x_stride);
+    const uint unit = unit_elems(FC_WTYPE);
+    const uint n_units = d.cols / unit;
+
+    const bool use_half = (FC_WTYPE == W_NVFP4 || FC_WTYPE == W_Q4_K ||
+                           FC_WTYPE == W_Q5_K || FC_WTYPE == W_Q6_K || FC_WTYPE == W_IQ2_XS ||
+                           FC_WTYPE == W_IQ2_S || FC_WTYPE == W_IQ3_XXS || FC_WTYPE == W_IQ3_S ||
+                           FC_WTYPE == W_IQ4_NL || FC_WTYPE == W_IQ4_XS);
+    float acc0[GEMV_MAX_R] = {0.0f};
+    float acc1[GEMV_MAX_R] = {0.0f};
+    float acc2[GEMV_MAX_R] = {0.0f};
+    if (use_half) {
+        for (uint u = li; u < n_units; u += lpr) {
+            half4 xh0[8], xh1[8], xh2[8];
+            #pragma unroll
+            for (uint i = 0; i < unit / 4; ++i) {
+                xh0[i] = half4(x0[u * (unit / 4) + i]);
+                xh1[i] = half4(x1[u * (unit / 4) + i]);
+                xh2[i] = half4(x2[u * (unit / 4) + i]);
+            }
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) {
+                if (r < n_rows) {
+                    device const uchar* wr = w + r * rb;
+                    dot_unit_half3(FC_WTYPE, wr, u, xh0, xh1, xh2, acc0[r], acc1[r], acc2[r]);
+                }
+            }
+        }
+    } else {
+        for (uint u = li; u < n_units; u += lpr) {
+            float4 xv0[8], xv1[8], xv2[8];
+            #pragma unroll
+            for (uint i = 0; i < unit / 4; ++i) {
+                xv0[i] = x0[u * (unit / 4) + i];
+                xv1[i] = x1[u * (unit / 4) + i];
+                xv2[i] = x2[u * (unit / 4) + i];
+            }
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) {
+                if (r < n_rows) {
+                    device const uchar* wr = w + r * rb;
+                    dot_unit_f3(FC_WTYPE, wr, u, xv0, xv1, xv2, acc0[r], acc1[r], acc2[r]);
+                }
+            }
+        }
+    }
+    const float scale = d.mat_scale ? d.mat_scale[0] : 1.0f;
+    if (lpr <= 32) {
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+            if (lpr == 32) {
+                acc0[r] = simd_sum(acc0[r]);
+                acc1[r] = simd_sum(acc1[r]);
+                acc2[r] = simd_sum(acc2[r]);
+            } else {
+                for (uint off = lpr / 2; off > 0; off >>= 1) {
+                    acc0[r] += simd_shuffle_xor(acc0[r], ushort(off));
+                    acc1[r] += simd_shuffle_xor(acc1[r], ushort(off));
+                    acc2[r] += simd_shuffle_xor(acc2[r], ushort(off));
+                }
+            }
+        }
+        if (li != 0) return;
+        for (uint r = 0; r < n_rows; ++r) {
+            gemv_store(d, 0, row0 + r, acc0[r], scale);
+            gemv_store(d, 1, row0 + r, acc1[r], scale);
+            gemv_store(d, 2, row0 + r, acc2[r], scale);
+        }
+        return;
+    }
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+        const float s0 = simd_sum(acc0[r]);
+        const float s1 = simd_sum(acc1[r]);
+        const float s2 = simd_sum(acc2[r]);
+        if (lane == 0) {
+            partial0[sg][r] = s0;
+            partial1[sg][r] = s1;
+            partial2[sg][r] = s2;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (li < n_rows) {
+        const uint sg0 = (tid / lpr) * (lpr / 32);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        for (uint k = 0; k < lpr / 32; ++k) {
+            s0 += partial0[sg0 + k][li];
+            s1 += partial1[sg0 + k][li];
+            s2 += partial2[sg0 + k][li];
+        }
+        gemv_store(d, 0, row0 + li, s0, scale);
+        gemv_store(d, 1, row0 + li, s1, scale);
+        gemv_store(d, 2, row0 + li, s2, scale);
     }
 }
 

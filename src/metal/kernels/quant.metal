@@ -21,7 +21,15 @@ enum WeightType : uint {
     W_F32 = 0,
     W_F16 = 1,
     W_Q8_0 = 8,
+    W_Q4_K = 12,
     W_Q5_K = 13,
+    W_Q6_K = 14,
+    W_IQ2_XS = 17,
+    W_IQ3_XXS = 18,
+    W_IQ4_NL = 20,
+    W_IQ3_S = 21,
+    W_IQ2_S = 22,
+    W_IQ4_XS = 23,
     W_BF16 = 30,
     W_MXFP4 = 39,
     W_NVFP4 = 40,
@@ -42,7 +50,15 @@ inline float bf16_to_float(ushort v) {
 inline ulong row_bytes(uint type, uint cols) {
     switch (type) {
         case W_Q8_0: return ulong(cols) / 32 * 34;
+        case W_Q4_K: return ulong(cols) / 256 * 144;
         case W_Q5_K: return ulong(cols) / 256 * 176;
+        case W_Q6_K: return ulong(cols) / 256 * 210;
+        case W_IQ2_XS: return ulong(cols) / 256 * 74;
+        case W_IQ3_XXS: return ulong(cols) / 256 * 98;
+        case W_IQ4_NL: return ulong(cols) / 32 * 18;
+        case W_IQ3_S: return ulong(cols) / 256 * 110;
+        case W_IQ2_S: return ulong(cols) / 256 * 82;
+        case W_IQ4_XS: return ulong(cols) / 256 * 136;
         case W_MXFP4: return ulong(cols) / 32 * 17;
         case W_NVFP4: return ulong(cols) / 64 * 36;
         case W_F16:
@@ -206,12 +222,173 @@ inline void load32_q5_k_half(device const uchar* row, uint blk_idx, thread half4
     }
 }
 
+inline float4 iq_unpack4(uint g32, uint sign4) {
+    const float4 v = float4(float(g32 & 0xFFu), float((g32 >> 8) & 0xFFu),
+                            float((g32 >> 16) & 0xFFu), float(g32 >> 24));
+    return select(v, -v, bool4(sign4 & 1u, sign4 & 2u, sign4 & 4u, sign4 & 8u));
+}
+
+inline void load32_q4_k_half(device const uchar* row, uint blk_idx, thread half4* o) {
+    device const uchar* blk = row + (blk_idx >> 3) * 144;
+    const uint sub = blk_idx & 7;
+    const float d = float(*(device const half*)blk);
+    const float dmin = float(*(device const half*)(blk + 2));
+    float sc, mn;
+    q5k_scale_min(blk + 4, sub, sc, mn);
+    const float scale = d * sc;
+    const float offset = dmin * mn;
+    device const packed_uchar4* ql = (device const packed_uchar4*)(blk + 16 + (sub >> 1) * 32);
+    const uint shift = (sub & 1) * 4;
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) {
+        const float4 q = float4((ql[i] >> shift) & 0xF);
+        o[i] = half4(scale * q - offset);
+    }
+}
+
+inline void load32_q6_k_half(device const uchar* row, uint blk_idx, thread half4* o) {
+    device const uchar* blk = row + (blk_idx >> 3) * 210;
+    const uint sub = blk_idx & 7;
+    const uint half_idx = sub >> 2;
+    const uint quarter = sub & 3;
+    const float d = float(*(device const half*)(blk + 208));
+    device const packed_uchar4* ql = (device const packed_uchar4*)(blk + half_idx * 64 + (quarter & 1) * 32);
+    device const packed_uchar4* qh = (device const packed_uchar4*)(blk + 128 + half_idx * 32);
+    device const char* sc = (device const char*)(blk + 192 + half_idx * 8 + quarter * 2);
+    const uint ql_shift = (quarter >> 1) * 4;
+    const uint qh_shift = quarter * 2;
+    const float s0 = d * float(sc[0]);
+    const float s1 = d * float(sc[1]);
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) {
+        const uchar4 l4 = (ql[i] >> ql_shift) & 0xF;
+        const uchar4 h4 = ((qh[i] >> qh_shift) & 3) << 4;
+        const float4 q = float4(int4(l4 | h4) - 32);
+        o[i] = half4(q * (i < 4 ? s0 : s1));
+    }
+}
+
+inline void load32_iq2_xs_half(device const uchar* row, uint blk_idx, thread half4* o) {
+    device const uchar* blk = row + (blk_idx >> 3) * 74;
+    const uint ib32 = blk_idx & 7;
+    const float d = float(*(device const half*)blk);
+    const uchar sc = blk[66 + ib32];
+    const float db0 = d * (0.5f + float(sc & 0xFu)) * 0.25f;
+    const float db1 = d * (0.5f + float(sc >> 4)) * 0.25f;
+    device const ushort* qs = (device const ushort*)(blk + 2 + 8 * ib32);
+    #pragma unroll
+    for (uint l = 0; l < 4; ++l) {
+        const uint q16 = qs[l];
+        const ulong g = kIq2xsGrid[q16 & 511u];
+        const uint signs = kIq2xsSigns[q16 >> 9];
+        const float dl = l < 2 ? db0 : db1;
+        o[2 * l + 0] = half4(iq_unpack4(uint(g), signs & 0xFu) * dl);
+        o[2 * l + 1] = half4(iq_unpack4(uint(g >> 32), signs >> 4) * dl);
+    }
+}
+
+inline void load32_iq2_s_half(device const uchar* row, uint blk_idx, thread half4* o) {
+    device const uchar* blk = row + (blk_idx >> 3) * 82;
+    const uint ib32 = blk_idx & 7;
+    const float d = float(*(device const half*)blk);
+    const uchar sc = blk[74 + ib32];
+    const float db0 = d * (0.5f + float(sc & 0xFu)) * 0.25f;
+    const float db1 = d * (0.5f + float(sc >> 4)) * 0.25f;
+    const uint qh = blk[66 + ib32];
+    device const uchar* qs = blk + 2 + 4 * ib32;
+    device const uchar* sg = blk + 34 + 4 * ib32;
+    #pragma unroll
+    for (uint l = 0; l < 4; ++l) {
+        const uint idx = uint(qs[l]) | ((qh << (8 - 2 * l)) & 0x300u);
+        const ulong g = kIq2sGrid[idx];
+        const uint signs = sg[l];
+        const float dl = l < 2 ? db0 : db1;
+        o[2 * l + 0] = half4(iq_unpack4(uint(g), signs & 0xFu) * dl);
+        o[2 * l + 1] = half4(iq_unpack4(uint(g >> 32), signs >> 4) * dl);
+    }
+}
+
+inline void load32_iq3_xxs_half(device const uchar* row, uint blk_idx, thread half4* o) {
+    device const uchar* blk = row + (blk_idx >> 3) * 98;
+    const uint ib32 = blk_idx & 7;
+    const float d = float(*(device const half*)blk);
+    const uint aux32 = load_u32_unaligned(blk + 66 + 4 * ib32);
+    const float db = d * (0.5f + float(aux32 >> 28)) * 0.5f;
+    device const uchar* qs = blk + 2 + 8 * ib32;
+    #pragma unroll
+    for (uint l = 0; l < 4; ++l) {
+        const uint signs = kIq2xsSigns[(aux32 >> (7 * l)) & 127u];
+        o[2 * l + 0] = half4(iq_unpack4(kIq3xxsGrid[qs[2 * l + 0]], signs & 0xFu) * db);
+        o[2 * l + 1] = half4(iq_unpack4(kIq3xxsGrid[qs[2 * l + 1]], signs >> 4) * db);
+    }
+}
+
+inline void load32_iq3_s_half(device const uchar* row, uint blk_idx, thread half4* o) {
+    device const uchar* blk = row + (blk_idx >> 3) * 110;
+    const uint ib32 = blk_idx & 7;
+    const float d = float(*(device const half*)blk);
+    const uchar sc_b = blk[106 + (ib32 >> 1)];
+    const uint sc_n = (ib32 & 1) ? (sc_b >> 4) : (sc_b & 0xFu);
+    const float db = d * float(1 + 2 * sc_n);
+    const uint qh = blk[66 + ib32];
+    device const uchar* qs = blk + 2 + 8 * ib32;
+    device const uchar* sg = blk + 74 + 4 * ib32;
+    #pragma unroll
+    for (uint l = 0; l < 4; ++l) {
+        const uint g1 = kIq3sGrid[uint(qs[2 * l + 0]) | ((qh << (8 - 2 * l)) & 256u)];
+        const uint g2 = kIq3sGrid[uint(qs[2 * l + 1]) | ((qh << (7 - 2 * l)) & 256u)];
+        const uint signs = sg[l];
+        o[2 * l + 0] = half4(iq_unpack4(g1, signs & 0xFu) * db);
+        o[2 * l + 1] = half4(iq_unpack4(g2, signs >> 4) * db);
+    }
+}
+
+inline void load32_iq4_nl_half(device const uchar* row, uint blk_idx, thread half4* o) {
+    device const uchar* blk = row + blk_idx * 18;
+    const float d = float(*(device const half*)blk);
+    device const packed_uchar4* qs = (device const packed_uchar4*)(blk + 2);
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const uchar4 b = qs[i];
+        o[i] = half4(float4(kIq4nlValues[b.x & 15], kIq4nlValues[b.y & 15],
+                            kIq4nlValues[b.z & 15], kIq4nlValues[b.w & 15]) * d);
+        o[4 + i] = half4(float4(kIq4nlValues[b.x >> 4], kIq4nlValues[b.y >> 4],
+                                kIq4nlValues[b.z >> 4], kIq4nlValues[b.w >> 4]) * d);
+    }
+}
+
+inline void load32_iq4_xs_half(device const uchar* row, uint blk_idx, thread half4* o) {
+    device const uchar* blk = row + (blk_idx >> 3) * 136;
+    const uint ib = blk_idx & 7;
+    const float d = float(*(device const half*)blk);
+    const uint sh = *(device const ushort*)(blk + 2);
+    const int ls = int((blk[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xFu) | int(((sh >> (2 * ib)) & 3u) << 4);
+    const float dl = d * float(ls - 32);
+    device const packed_uchar4* qs = (device const packed_uchar4*)(blk + 8 + 16 * ib);
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const uchar4 b = qs[i];
+        o[i] = half4(float4(kIq4nlValues[b.x & 15], kIq4nlValues[b.y & 15],
+                            kIq4nlValues[b.z & 15], kIq4nlValues[b.w & 15]) * dl);
+        o[4 + i] = half4(float4(kIq4nlValues[b.x >> 4], kIq4nlValues[b.y >> 4],
+                                kIq4nlValues[b.z >> 4], kIq4nlValues[b.w >> 4]) * dl);
+    }
+}
+
 inline void load32_half(uint type, device const uchar* row, uint blk_idx, thread half4* o) {
     switch (type) {
         case W_MXFP4: load32_mxfp4_half(row, blk_idx, o); return;
         case W_Q8_0: load32_q8_0_half(row, blk_idx, o); return;
         case W_NVFP4: load32_nvfp4_half(row, blk_idx, o); return;
+        case W_Q4_K: load32_q4_k_half(row, blk_idx, o); return;
         case W_Q5_K: load32_q5_k_half(row, blk_idx, o); return;
+        case W_Q6_K: load32_q6_k_half(row, blk_idx, o); return;
+        case W_IQ2_XS: load32_iq2_xs_half(row, blk_idx, o); return;
+        case W_IQ2_S: load32_iq2_s_half(row, blk_idx, o); return;
+        case W_IQ3_XXS: load32_iq3_xxs_half(row, blk_idx, o); return;
+        case W_IQ3_S: load32_iq3_s_half(row, blk_idx, o); return;
+        case W_IQ4_NL: load32_iq4_nl_half(row, blk_idx, o); return;
+        case W_IQ4_XS: load32_iq4_xs_half(row, blk_idx, o); return;
         case W_F16: {
             device const half4* p = (device const half4*)row + blk_idx * 8;
             #pragma unroll
@@ -242,6 +419,21 @@ inline void load16(uint type, device const uchar* row, uint c, thread float4* o)
         case W_Q8_0: load16_q8_0(row, c, o); return;
         case W_NVFP4: load16_nvfp4(row, c, o); return;
         case W_Q5_K: load16_q5_k(row, c, o); return;
+        case W_Q4_K:
+        case W_Q6_K:
+        case W_IQ2_XS:
+        case W_IQ2_S:
+        case W_IQ3_XXS:
+        case W_IQ3_S:
+        case W_IQ4_NL:
+        case W_IQ4_XS: {
+            half4 h[8];
+            load32_half(type, row, c >> 1, h);
+            const uint off = (c & 1) * 4;
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) o[i] = float4(h[off + i]);
+            return;
+        }
         case W_F16: {
             device const half4* p = (device const half4*)row + c * 4;
             for (uint i = 0; i < 4; ++i) o[i] = float4(p[i]);
@@ -267,7 +459,15 @@ inline uint unit_elems(uint type) {
     switch (type) {
         case W_F32: return 4;
         case W_MXFP4:
-        case W_NVFP4: return 32;
+        case W_NVFP4:
+        case W_Q4_K:
+        case W_Q6_K:
+        case W_IQ2_XS:
+        case W_IQ2_S:
+        case W_IQ3_XXS:
+        case W_IQ3_S:
+        case W_IQ4_NL:
+        case W_IQ4_XS: return 32;
         case W_Q5_K: return 16;
         default: return 8;
     }
@@ -365,6 +565,702 @@ inline float dot_unit_q5_k(device const uchar* row, uint u, thread const float4*
     return float(*(device const half*)blk) * sc * qx - float(*(device const half*)(blk + 2)) * mn * sx;
 }
 
+inline float dot_unit_q4_k(device const uchar* row, uint u, thread const float4* x) {
+    device const uchar* blk = row + (u >> 3) * 144;
+    const uint sub = u & 7;
+    float sc, mn;
+    q5k_scale_min(blk + 4, sub, sc, mn);
+    device const packed_uchar4* ql = (device const packed_uchar4*)(blk + 16 + (sub >> 1) * 32);
+    const uint shift = (sub & 1) * 4;
+    float qx = 0.0f, sx = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) {
+        const float4 q = float4((ql[i] >> shift) & 0xF);
+        qx += dot(q, x[i]);
+        sx += x[i].x + x[i].y + x[i].z + x[i].w;
+    }
+    return float(*(device const half*)blk) * sc * qx - float(*(device const half*)(blk + 2)) * mn * sx;
+}
+
+inline float dot_unit_q6_k(device const uchar* row, uint u, thread const float4* x) {
+    device const uchar* blk = row + (u >> 3) * 210;
+    const uint sub = u & 7;
+    const uint half_idx = sub >> 2;
+    const uint quarter = sub & 3;
+    device const packed_uchar4* ql = (device const packed_uchar4*)(blk + half_idx * 64 + (quarter & 1) * 32);
+    device const packed_uchar4* qh = (device const packed_uchar4*)(blk + 128 + half_idx * 32);
+    device const char* sc = (device const char*)(blk + 192 + half_idx * 8 + quarter * 2);
+    const uint ql_shift = (quarter >> 1) * 4;
+    const uint qh_shift = quarter * 2;
+    float a0 = 0.0f, a1 = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const uchar4 l4 = (ql[i] >> ql_shift) & 0xF;
+        const uchar4 h4 = ((qh[i] >> qh_shift) & 3) << 4;
+        a0 += dot(float4(int4(l4 | h4) - 32), x[i]);
+    }
+    #pragma unroll
+    for (uint i = 4; i < 8; ++i) {
+        const uchar4 l4 = (ql[i] >> ql_shift) & 0xF;
+        const uchar4 h4 = ((qh[i] >> qh_shift) & 3) << 4;
+        a1 += dot(float4(int4(l4 | h4) - 32), x[i]);
+    }
+    return float(*(device const half*)(blk + 208)) * (float(sc[0]) * a0 + float(sc[1]) * a1);
+}
+
+inline float dot_unit_iq2_xs(device const uchar* row, uint u, thread const float4* x) {
+    device const uchar* blk = row + (u >> 3) * 74;
+    const uint ib32 = u & 7;
+    const uchar sc = blk[66 + ib32];
+    device const ushort* qs = (device const ushort*)(blk + 2 + 8 * ib32);
+    float a0 = 0.0f, a1 = 0.0f;
+    #pragma unroll
+    for (uint l = 0; l < 2; ++l) {
+        const uint q16 = qs[l];
+        const ulong g = kIq2xsGrid[q16 & 511u];
+        const uint signs = kIq2xsSigns[q16 >> 9];
+        a0 += dot(iq_unpack4(uint(g), signs & 0xFu), x[2 * l + 0]) +
+              dot(iq_unpack4(uint(g >> 32), signs >> 4), x[2 * l + 1]);
+    }
+    #pragma unroll
+    for (uint l = 2; l < 4; ++l) {
+        const uint q16 = qs[l];
+        const ulong g = kIq2xsGrid[q16 & 511u];
+        const uint signs = kIq2xsSigns[q16 >> 9];
+        a1 += dot(iq_unpack4(uint(g), signs & 0xFu), x[2 * l + 0]) +
+              dot(iq_unpack4(uint(g >> 32), signs >> 4), x[2 * l + 1]);
+    }
+    const float d = float(*(device const half*)blk) * 0.25f;
+    return d * ((0.5f + float(sc & 0xFu)) * a0 + (0.5f + float(sc >> 4)) * a1);
+}
+
+inline float dot_unit_iq2_s(device const uchar* row, uint u, thread const float4* x) {
+    device const uchar* blk = row + (u >> 3) * 82;
+    const uint ib32 = u & 7;
+    const uchar sc = blk[74 + ib32];
+    const uint qh = blk[66 + ib32];
+    device const uchar* qs = blk + 2 + 4 * ib32;
+    device const uchar* sg = blk + 34 + 4 * ib32;
+    float a0 = 0.0f, a1 = 0.0f;
+    #pragma unroll
+    for (uint l = 0; l < 2; ++l) {
+        const ulong g = kIq2sGrid[uint(qs[l]) | ((qh << (8 - 2 * l)) & 0x300u)];
+        const uint signs = sg[l];
+        a0 += dot(iq_unpack4(uint(g), signs & 0xFu), x[2 * l + 0]) +
+              dot(iq_unpack4(uint(g >> 32), signs >> 4), x[2 * l + 1]);
+    }
+    #pragma unroll
+    for (uint l = 2; l < 4; ++l) {
+        const ulong g = kIq2sGrid[uint(qs[l]) | ((qh << (8 - 2 * l)) & 0x300u)];
+        const uint signs = sg[l];
+        a1 += dot(iq_unpack4(uint(g), signs & 0xFu), x[2 * l + 0]) +
+              dot(iq_unpack4(uint(g >> 32), signs >> 4), x[2 * l + 1]);
+    }
+    const float d = float(*(device const half*)blk) * 0.25f;
+    return d * ((0.5f + float(sc & 0xFu)) * a0 + (0.5f + float(sc >> 4)) * a1);
+}
+
+inline float dot_unit_iq3_xxs(device const uchar* row, uint u, thread const float4* x) {
+    device const uchar* blk = row + (u >> 3) * 98;
+    const uint ib32 = u & 7;
+    const uint aux32 = load_u32_unaligned(blk + 66 + 4 * ib32);
+    device const uchar* qs = blk + 2 + 8 * ib32;
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint l = 0; l < 4; ++l) {
+        const uint signs = kIq2xsSigns[(aux32 >> (7 * l)) & 127u];
+        acc += dot(iq_unpack4(kIq3xxsGrid[qs[2 * l + 0]], signs & 0xFu), x[2 * l + 0]) +
+               dot(iq_unpack4(kIq3xxsGrid[qs[2 * l + 1]], signs >> 4), x[2 * l + 1]);
+    }
+    return float(*(device const half*)blk) * (0.5f + float(aux32 >> 28)) * 0.5f * acc;
+}
+
+inline float dot_unit_iq3_s(device const uchar* row, uint u, thread const float4* x) {
+    device const uchar* blk = row + (u >> 3) * 110;
+    const uint ib32 = u & 7;
+    const uchar sc_b = blk[106 + (ib32 >> 1)];
+    const uint sc_n = (ib32 & 1) ? (sc_b >> 4) : (sc_b & 0xFu);
+    const uint qh = blk[66 + ib32];
+    device const uchar* qs = blk + 2 + 8 * ib32;
+    device const uchar* sg = blk + 74 + 4 * ib32;
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint l = 0; l < 4; ++l) {
+        const uint g1 = kIq3sGrid[uint(qs[2 * l + 0]) | ((qh << (8 - 2 * l)) & 256u)];
+        const uint g2 = kIq3sGrid[uint(qs[2 * l + 1]) | ((qh << (7 - 2 * l)) & 256u)];
+        const uint signs = sg[l];
+        acc += dot(iq_unpack4(g1, signs & 0xFu), x[2 * l + 0]) +
+               dot(iq_unpack4(g2, signs >> 4), x[2 * l + 1]);
+    }
+    return float(*(device const half*)blk) * float(1 + 2 * sc_n) * acc;
+}
+
+inline float dot_unit_iq4_nl(device const uchar* row, uint u, thread const float4* x) {
+    device const uchar* blk = row + u * 18;
+    device const packed_uchar4* qs = (device const packed_uchar4*)(blk + 2);
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const uchar4 b = qs[i];
+        acc += dot(float4(kIq4nlValues[b.x & 15], kIq4nlValues[b.y & 15],
+                          kIq4nlValues[b.z & 15], kIq4nlValues[b.w & 15]), x[i]) +
+               dot(float4(kIq4nlValues[b.x >> 4], kIq4nlValues[b.y >> 4],
+                          kIq4nlValues[b.z >> 4], kIq4nlValues[b.w >> 4]), x[4 + i]);
+    }
+    return acc * float(*(device const half*)blk);
+}
+
+inline float dot_unit_iq4_xs(device const uchar* row, uint u, thread const float4* x) {
+    device const uchar* blk = row + (u >> 3) * 136;
+    const uint ib = u & 7;
+    const uint sh = *(device const ushort*)(blk + 2);
+    const int ls = int((blk[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xFu) | int(((sh >> (2 * ib)) & 3u) << 4);
+    device const packed_uchar4* qs = (device const packed_uchar4*)(blk + 8 + 16 * ib);
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const uchar4 b = qs[i];
+        acc += dot(float4(kIq4nlValues[b.x & 15], kIq4nlValues[b.y & 15],
+                          kIq4nlValues[b.z & 15], kIq4nlValues[b.w & 15]), x[i]) +
+               dot(float4(kIq4nlValues[b.x >> 4], kIq4nlValues[b.y >> 4],
+                          kIq4nlValues[b.z >> 4], kIq4nlValues[b.w >> 4]), x[4 + i]);
+    }
+    return acc * float(*(device const half*)blk) * float(ls - 32);
+}
+
+inline half4 iq_unpack4_h(uint g32, uint sign4) {
+    const half4 v = half4(as_type<uchar4>(g32));
+    return select(v, -v, bool4(sign4 & 1u, sign4 & 2u, sign4 & 4u, sign4 & 8u));
+}
+
+inline float dot_unit_q8_0_h(device const uchar* row, uint u, thread const half4* x) {
+    device const uchar* blk = row + (u >> 2) * 34;
+    device const packed_char4* q = (device const packed_char4*)(blk + 2 + (u & 3) * 8);
+    const float acc = float(dot(half4(char4(q[0])), x[0])) + float(dot(half4(char4(q[1])), x[1]));
+    return acc * float(*(device const half*)blk);
+}
+
+inline float dot_unit_q4_k_h(device const uchar* row, uint u, thread const half4* x) {
+    device const uchar* blk = row + (u >> 3) * 144;
+    const uint sub = u & 7;
+    float sc, mn;
+    q5k_scale_min(blk + 4, sub, sc, mn);
+    device const packed_uchar4* ql = (device const packed_uchar4*)(blk + 16 + (sub >> 1) * 32);
+    const uint shift = (sub & 1) * 4;
+    float qx = 0.0f, sx = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) {
+        const half4 q = half4((ql[i] >> shift) & 0xF);
+        qx += float(dot(q, x[i]));
+        sx += float(x[i].x + x[i].y + x[i].z + x[i].w);
+    }
+    return float(*(device const half*)blk) * sc * qx - float(*(device const half*)(blk + 2)) * mn * sx;
+}
+
+inline float dot_unit_q5_k_h(device const uchar* row, uint u, thread const half4* x) {
+    device const uchar* blk = row + (u >> 4) * 176;
+    const uint within = u & 15;
+    const uint sub = within >> 1;
+    const uint l0 = (within & 1) * 16;
+    float sc, mn;
+    q5k_scale_min(blk + 4, sub, sc, mn);
+    device const packed_uchar4* qh = (device const packed_uchar4*)(blk + 16 + l0);
+    device const packed_uchar4* ql = (device const packed_uchar4*)(blk + 48 + (sub >> 1) * 32 + l0);
+    const uint shift = (sub & 1) * 4;
+    float qx = 0.0f, sx = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const uchar4 l4 = ql[i];
+        const uchar4 h4 = qh[i];
+        const half4 q = half4(((l4 >> shift) & 0xF) | (((h4 >> sub) & 1) << 4));
+        qx += float(dot(q, x[i]));
+        sx += float(x[i].x + x[i].y + x[i].z + x[i].w);
+    }
+    return float(*(device const half*)blk) * sc * qx - float(*(device const half*)(blk + 2)) * mn * sx;
+}
+
+inline float dot_unit_q6_k_h(device const uchar* row, uint u, thread const half4* x) {
+    device const uchar* blk = row + (u >> 3) * 210;
+    const uint sub = u & 7;
+    const uint half_idx = sub >> 2;
+    const uint quarter = sub & 3;
+    device const packed_uchar4* ql = (device const packed_uchar4*)(blk + half_idx * 64 + (quarter & 1) * 32);
+    device const packed_uchar4* qh = (device const packed_uchar4*)(blk + 128 + half_idx * 32);
+    device const char* sc = (device const char*)(blk + 192 + half_idx * 8 + quarter * 2);
+    const uint ql_shift = (quarter >> 1) * 4;
+    const uint qh_shift = quarter * 2;
+    float a0 = 0.0f, a1 = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const uchar4 l4 = (ql[i] >> ql_shift) & 0xF;
+        const uchar4 h4 = ((qh[i] >> qh_shift) & 3) << 4;
+        a0 += float(dot(half4(short4(l4 | h4) - 32), x[i]));
+    }
+    #pragma unroll
+    for (uint i = 4; i < 8; ++i) {
+        const uchar4 l4 = (ql[i] >> ql_shift) & 0xF;
+        const uchar4 h4 = ((qh[i] >> qh_shift) & 3) << 4;
+        a1 += float(dot(half4(short4(l4 | h4) - 32), x[i]));
+    }
+    return float(*(device const half*)(blk + 208)) * (float(sc[0]) * a0 + float(sc[1]) * a1);
+}
+
+inline float dot_unit_iq2_xs_h(device const uchar* row, uint u, thread const half4* x) {
+    device const uchar* blk = row + (u >> 3) * 74;
+    const uint ib32 = u & 7;
+    const uchar sc = blk[66 + ib32];
+    device const ushort* qs = (device const ushort*)(blk + 2 + 8 * ib32);
+    float a0 = 0.0f, a1 = 0.0f;
+    #pragma unroll
+    for (uint l = 0; l < 2; ++l) {
+        const uint q16 = qs[l];
+        const ulong g = kIq2xsGrid[q16 & 511u];
+        const uint signs = kIq2xsSigns[q16 >> 9];
+        a0 += float(dot(iq_unpack4_h(uint(g), signs & 0xFu), x[2 * l + 0])) +
+              float(dot(iq_unpack4_h(uint(g >> 32), signs >> 4), x[2 * l + 1]));
+    }
+    #pragma unroll
+    for (uint l = 2; l < 4; ++l) {
+        const uint q16 = qs[l];
+        const ulong g = kIq2xsGrid[q16 & 511u];
+        const uint signs = kIq2xsSigns[q16 >> 9];
+        a1 += float(dot(iq_unpack4_h(uint(g), signs & 0xFu), x[2 * l + 0])) +
+              float(dot(iq_unpack4_h(uint(g >> 32), signs >> 4), x[2 * l + 1]));
+    }
+    const float d = float(*(device const half*)blk) * 0.25f;
+    return d * ((0.5f + float(sc & 0xFu)) * a0 + (0.5f + float(sc >> 4)) * a1);
+}
+
+inline float dot_unit_iq2_s_h(device const uchar* row, uint u, thread const half4* x) {
+    device const uchar* blk = row + (u >> 3) * 82;
+    const uint ib32 = u & 7;
+    const uchar sc = blk[74 + ib32];
+    const uint qh = blk[66 + ib32];
+    device const uchar* qs = blk + 2 + 4 * ib32;
+    device const uchar* sg = blk + 34 + 4 * ib32;
+    float a0 = 0.0f, a1 = 0.0f;
+    #pragma unroll
+    for (uint l = 0; l < 2; ++l) {
+        const ulong g = kIq2sGrid[uint(qs[l]) | ((qh << (8 - 2 * l)) & 0x300u)];
+        const uint signs = sg[l];
+        a0 += float(dot(iq_unpack4_h(uint(g), signs & 0xFu), x[2 * l + 0])) +
+              float(dot(iq_unpack4_h(uint(g >> 32), signs >> 4), x[2 * l + 1]));
+    }
+    #pragma unroll
+    for (uint l = 2; l < 4; ++l) {
+        const ulong g = kIq2sGrid[uint(qs[l]) | ((qh << (8 - 2 * l)) & 0x300u)];
+        const uint signs = sg[l];
+        a1 += float(dot(iq_unpack4_h(uint(g), signs & 0xFu), x[2 * l + 0])) +
+              float(dot(iq_unpack4_h(uint(g >> 32), signs >> 4), x[2 * l + 1]));
+    }
+    const float d = float(*(device const half*)blk) * 0.25f;
+    return d * ((0.5f + float(sc & 0xFu)) * a0 + (0.5f + float(sc >> 4)) * a1);
+}
+
+inline float dot_unit_iq3_xxs_h(device const uchar* row, uint u, thread const half4* x) {
+    device const uchar* blk = row + (u >> 3) * 98;
+    const uint ib32 = u & 7;
+    const uint aux32 = load_u32_unaligned(blk + 66 + 4 * ib32);
+    device const uchar* qs = blk + 2 + 8 * ib32;
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint l = 0; l < 4; ++l) {
+        const uint signs = kIq2xsSigns[(aux32 >> (7 * l)) & 127u];
+        acc += float(dot(iq_unpack4_h(kIq3xxsGrid[qs[2 * l + 0]], signs & 0xFu), x[2 * l + 0])) +
+               float(dot(iq_unpack4_h(kIq3xxsGrid[qs[2 * l + 1]], signs >> 4), x[2 * l + 1]));
+    }
+    return float(*(device const half*)blk) * (0.5f + float(aux32 >> 28)) * 0.5f * acc;
+}
+
+inline float dot_unit_iq3_s_h(device const uchar* row, uint u, thread const half4* x) {
+    device const uchar* blk = row + (u >> 3) * 110;
+    const uint ib32 = u & 7;
+    const uchar sc_b = blk[106 + (ib32 >> 1)];
+    const uint sc_n = (ib32 & 1) ? (sc_b >> 4) : (sc_b & 0xFu);
+    const uint qh = blk[66 + ib32];
+    device const uchar* qs = blk + 2 + 8 * ib32;
+    device const uchar* sg = blk + 74 + 4 * ib32;
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint l = 0; l < 4; ++l) {
+        const uint g1 = kIq3sGrid[uint(qs[2 * l + 0]) | ((qh << (8 - 2 * l)) & 256u)];
+        const uint g2 = kIq3sGrid[uint(qs[2 * l + 1]) | ((qh << (7 - 2 * l)) & 256u)];
+        const uint signs = sg[l];
+        acc += float(dot(iq_unpack4_h(g1, signs & 0xFu), x[2 * l + 0])) +
+               float(dot(iq_unpack4_h(g2, signs >> 4), x[2 * l + 1]));
+    }
+    return float(*(device const half*)blk) * float(1 + 2 * sc_n) * acc;
+}
+
+inline float dot_unit_iq4_nl_h(device const uchar* row, uint u, thread const half4* x) {
+    device const uchar* blk = row + u * 18;
+    device const packed_uchar4* qs = (device const packed_uchar4*)(blk + 2);
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const uchar4 b = qs[i];
+        acc += float(dot(half4(kIq4nlValues[b.x & 15], kIq4nlValues[b.y & 15],
+                               kIq4nlValues[b.z & 15], kIq4nlValues[b.w & 15]), x[i])) +
+               float(dot(half4(kIq4nlValues[b.x >> 4], kIq4nlValues[b.y >> 4],
+                               kIq4nlValues[b.z >> 4], kIq4nlValues[b.w >> 4]), x[4 + i]));
+    }
+    return acc * float(*(device const half*)blk);
+}
+
+inline float dot_unit_iq4_xs_h(device const uchar* row, uint u, thread const half4* x) {
+    device const uchar* blk = row + (u >> 3) * 136;
+    const uint ib = u & 7;
+    const uint sh = *(device const ushort*)(blk + 2);
+    const int ls = int((blk[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xFu) | int(((sh >> (2 * ib)) & 3u) << 4);
+    device const packed_uchar4* qs = (device const packed_uchar4*)(blk + 8 + 16 * ib);
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const uchar4 b = qs[i];
+        acc += float(dot(half4(kIq4nlValues[b.x & 15], kIq4nlValues[b.y & 15],
+                               kIq4nlValues[b.z & 15], kIq4nlValues[b.w & 15]), x[i])) +
+               float(dot(half4(kIq4nlValues[b.x >> 4], kIq4nlValues[b.y >> 4],
+                               kIq4nlValues[b.z >> 4], kIq4nlValues[b.w >> 4]), x[4 + i]));
+    }
+    return acc * float(*(device const half*)blk) * float(ls - 32);
+}
+
+inline float dot_unit_half(uint type, device const uchar* row, uint u, thread const half4* x) {
+    switch (type) {
+        case W_NVFP4: return dot_unit_nvfp4_h(row, u, x);
+        case W_Q8_0: return dot_unit_q8_0_h(row, u, x);
+        case W_Q4_K: return dot_unit_q4_k_h(row, u, x);
+        case W_Q5_K: return dot_unit_q5_k_h(row, u, x);
+        case W_Q6_K: return dot_unit_q6_k_h(row, u, x);
+        case W_IQ2_XS: return dot_unit_iq2_xs_h(row, u, x);
+        case W_IQ2_S: return dot_unit_iq2_s_h(row, u, x);
+        case W_IQ3_XXS: return dot_unit_iq3_xxs_h(row, u, x);
+        case W_IQ3_S: return dot_unit_iq3_s_h(row, u, x);
+        case W_IQ4_NL: return dot_unit_iq4_nl_h(row, u, x);
+        case W_IQ4_XS: return dot_unit_iq4_xs_h(row, u, x);
+        default: return 0.0f;
+    }
+}
+
+inline void dot_unit_half2(uint type, device const uchar* row, uint u,
+                           thread const half4* x0, thread const half4* x1,
+                           float sx0, float sx1,
+                           thread float& o0, thread float& o1) {
+    switch (type) {
+        case W_Q4_K: {
+            device const uchar* blk = row + (u >> 3) * 144;
+            const uint sub = u & 7;
+            float sc, mn;
+            q5k_scale_min(blk + 4, sub, sc, mn);
+            device const packed_uchar4* ql = (device const packed_uchar4*)(blk + 16 + (sub >> 1) * 32);
+            const uint shift = (sub & 1) * 4;
+            float qx0 = 0.0f, qx1 = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                const half4 q = half4((ql[i] >> shift) & 0xF);
+                qx0 += float(dot(q, x0[i]));
+                qx1 += float(dot(q, x1[i]));
+            }
+            const float dsc = float(*(device const half*)blk) * sc;
+            const float dmn = float(*(device const half*)(blk + 2)) * mn;
+            o0 += dsc * qx0 - dmn * sx0;
+            o1 += dsc * qx1 - dmn * sx1;
+            return;
+        }
+        case W_Q5_K: {
+            device const uchar* blk = row + (u >> 4) * 176;
+            const uint within = u & 15;
+            const uint sub = within >> 1;
+            const uint l0 = (within & 1) * 16;
+            float sc, mn;
+            q5k_scale_min(blk + 4, sub, sc, mn);
+            device const packed_uchar4* qh = (device const packed_uchar4*)(blk + 16 + l0);
+            device const packed_uchar4* ql = (device const packed_uchar4*)(blk + 48 + (sub >> 1) * 32 + l0);
+            const uint shift = (sub & 1) * 4;
+            float qx0 = 0.0f, qx1 = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                const half4 q = half4(((ql[i] >> shift) & 0xF) | (((qh[i] >> sub) & 1) << 4));
+                qx0 += float(dot(q, x0[i]));
+                qx1 += float(dot(q, x1[i]));
+            }
+            const float dsc = float(*(device const half*)blk) * sc;
+            const float dmn = float(*(device const half*)(blk + 2)) * mn;
+            o0 += dsc * qx0 - dmn * sx0;
+            o1 += dsc * qx1 - dmn * sx1;
+            return;
+        }
+        case W_Q6_K: {
+            device const uchar* blk = row + (u >> 3) * 210;
+            const uint sub = u & 7;
+            const uint half_idx = sub >> 2;
+            const uint quarter = sub & 3;
+            device const packed_uchar4* ql = (device const packed_uchar4*)(blk + half_idx * 64 + (quarter & 1) * 32);
+            device const packed_uchar4* qh = (device const packed_uchar4*)(blk + 128 + half_idx * 32);
+            device const char* sc = (device const char*)(blk + 192 + half_idx * 8 + quarter * 2);
+            const uint ql_shift = (quarter >> 1) * 4;
+            const uint qh_shift = quarter * 2;
+            float a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                const half4 q = half4(short4(((ql[i] >> ql_shift) & 0xF) | (((qh[i] >> qh_shift) & 3) << 4)) - 32);
+                a0 += float(dot(q, x0[i]));
+                b0 += float(dot(q, x1[i]));
+            }
+            #pragma unroll
+            for (uint i = 4; i < 8; ++i) {
+                const half4 q = half4(short4(((ql[i] >> ql_shift) & 0xF) | (((qh[i] >> qh_shift) & 3) << 4)) - 32);
+                a1 += float(dot(q, x0[i]));
+                b1 += float(dot(q, x1[i]));
+            }
+            const float d = float(*(device const half*)(blk + 208));
+            const float s0 = float(sc[0]), s1 = float(sc[1]);
+            o0 += d * (s0 * a0 + s1 * a1);
+            o1 += d * (s0 * b0 + s1 * b1);
+            return;
+        }
+        case W_IQ2_XS: {
+            device const uchar* blk = row + (u >> 3) * 74;
+            const uint ib32 = u & 7;
+            const uchar sc = blk[66 + ib32];
+            device const ushort* qs = (device const ushort*)(blk + 2 + 8 * ib32);
+            float a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+            #pragma unroll
+            for (uint l = 0; l < 2; ++l) {
+                const uint q16 = qs[l];
+                const ulong g = kIq2xsGrid[q16 & 511u];
+                const uint signs = kIq2xsSigns[q16 >> 9];
+                const half4 w0 = iq_unpack4_h(uint(g), signs & 0xFu);
+                const half4 w1 = iq_unpack4_h(uint(g >> 32), signs >> 4);
+                a0 += float(dot(w0, x0[2 * l + 0])) + float(dot(w1, x0[2 * l + 1]));
+                b0 += float(dot(w0, x1[2 * l + 0])) + float(dot(w1, x1[2 * l + 1]));
+            }
+            #pragma unroll
+            for (uint l = 2; l < 4; ++l) {
+                const uint q16 = qs[l];
+                const ulong g = kIq2xsGrid[q16 & 511u];
+                const uint signs = kIq2xsSigns[q16 >> 9];
+                const half4 w0 = iq_unpack4_h(uint(g), signs & 0xFu);
+                const half4 w1 = iq_unpack4_h(uint(g >> 32), signs >> 4);
+                a1 += float(dot(w0, x0[2 * l + 0])) + float(dot(w1, x0[2 * l + 1]));
+                b1 += float(dot(w0, x1[2 * l + 0])) + float(dot(w1, x1[2 * l + 1]));
+            }
+            const float d = float(*(device const half*)blk) * 0.25f;
+            const float s0 = 0.5f + float(sc & 0xFu), s1 = 0.5f + float(sc >> 4);
+            o0 += d * (s0 * a0 + s1 * a1);
+            o1 += d * (s0 * b0 + s1 * b1);
+            return;
+        }
+        case W_IQ2_S: {
+            device const uchar* blk = row + (u >> 3) * 82;
+            const uint ib32 = u & 7;
+            const uchar sc = blk[74 + ib32];
+            const uint qh = blk[66 + ib32];
+            device const uchar* qs = blk + 2 + 4 * ib32;
+            device const uchar* sg = blk + 34 + 4 * ib32;
+            float a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+            #pragma unroll
+            for (uint l = 0; l < 2; ++l) {
+                const ulong g = kIq2sGrid[uint(qs[l]) | ((qh << (8 - 2 * l)) & 0x300u)];
+                const uint signs = sg[l];
+                const half4 w0 = iq_unpack4_h(uint(g), signs & 0xFu);
+                const half4 w1 = iq_unpack4_h(uint(g >> 32), signs >> 4);
+                a0 += float(dot(w0, x0[2 * l + 0])) + float(dot(w1, x0[2 * l + 1]));
+                b0 += float(dot(w0, x1[2 * l + 0])) + float(dot(w1, x1[2 * l + 1]));
+            }
+            #pragma unroll
+            for (uint l = 2; l < 4; ++l) {
+                const ulong g = kIq2sGrid[uint(qs[l]) | ((qh << (8 - 2 * l)) & 0x300u)];
+                const uint signs = sg[l];
+                const half4 w0 = iq_unpack4_h(uint(g), signs & 0xFu);
+                const half4 w1 = iq_unpack4_h(uint(g >> 32), signs >> 4);
+                a1 += float(dot(w0, x0[2 * l + 0])) + float(dot(w1, x0[2 * l + 1]));
+                b1 += float(dot(w0, x1[2 * l + 0])) + float(dot(w1, x1[2 * l + 1]));
+            }
+            const float d = float(*(device const half*)blk) * 0.25f;
+            const float s0 = 0.5f + float(sc & 0xFu), s1 = 0.5f + float(sc >> 4);
+            o0 += d * (s0 * a0 + s1 * a1);
+            o1 += d * (s0 * b0 + s1 * b1);
+            return;
+        }
+        case W_IQ3_XXS: {
+            device const uchar* blk = row + (u >> 3) * 98;
+            const uint ib32 = u & 7;
+            const uint aux32 = load_u32_unaligned(blk + 66 + 4 * ib32);
+            device const uchar* qs = blk + 2 + 8 * ib32;
+            float a0 = 0.0f, b0 = 0.0f;
+            #pragma unroll
+            for (uint l = 0; l < 4; ++l) {
+                const uint signs = kIq2xsSigns[(aux32 >> (7 * l)) & 127u];
+                const half4 w0 = iq_unpack4_h(kIq3xxsGrid[qs[2 * l + 0]], signs & 0xFu);
+                const half4 w1 = iq_unpack4_h(kIq3xxsGrid[qs[2 * l + 1]], signs >> 4);
+                a0 += float(dot(w0, x0[2 * l + 0])) + float(dot(w1, x0[2 * l + 1]));
+                b0 += float(dot(w0, x1[2 * l + 0])) + float(dot(w1, x1[2 * l + 1]));
+            }
+            const float d = float(*(device const half*)blk) * (0.5f + float(aux32 >> 28)) * 0.5f;
+            o0 += d * a0;
+            o1 += d * b0;
+            return;
+        }
+        case W_IQ3_S: {
+            device const uchar* blk = row + (u >> 3) * 110;
+            const uint ib32 = u & 7;
+            const uchar sc_b = blk[106 + (ib32 >> 1)];
+            const uint sc_n = (ib32 & 1) ? (sc_b >> 4) : (sc_b & 0xFu);
+            const uint qh = blk[66 + ib32];
+            device const uchar* qs = blk + 2 + 8 * ib32;
+            device const uchar* sg = blk + 74 + 4 * ib32;
+            float a0 = 0.0f, b0 = 0.0f;
+            #pragma unroll
+            for (uint l = 0; l < 4; ++l) {
+                const uint g1 = kIq3sGrid[uint(qs[2 * l + 0]) | ((qh << (8 - 2 * l)) & 256u)];
+                const uint g2 = kIq3sGrid[uint(qs[2 * l + 1]) | ((qh << (7 - 2 * l)) & 256u)];
+                const uint signs = sg[l];
+                const half4 w0 = iq_unpack4_h(g1, signs & 0xFu);
+                const half4 w1 = iq_unpack4_h(g2, signs >> 4);
+                a0 += float(dot(w0, x0[2 * l + 0])) + float(dot(w1, x0[2 * l + 1]));
+                b0 += float(dot(w0, x1[2 * l + 0])) + float(dot(w1, x1[2 * l + 1]));
+            }
+            const float d = float(*(device const half*)blk) * float(1 + 2 * sc_n);
+            o0 += d * a0;
+            o1 += d * b0;
+            return;
+        }
+        case W_IQ4_XS: {
+            device const uchar* blk = row + (u >> 3) * 136;
+            const uint ib = u & 7;
+            const uint sh = *(device const ushort*)(blk + 2);
+            const int ls = int((blk[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xFu) | int(((sh >> (2 * ib)) & 3u) << 4);
+            device const packed_uchar4* qs = (device const packed_uchar4*)(blk + 8 + 16 * ib);
+            float a0 = 0.0f, b0 = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                const uchar4 b = qs[i];
+                const half4 w0 = half4(kIq4nlValues[b.x & 15], kIq4nlValues[b.y & 15],
+                                       kIq4nlValues[b.z & 15], kIq4nlValues[b.w & 15]);
+                const half4 w1 = half4(kIq4nlValues[b.x >> 4], kIq4nlValues[b.y >> 4],
+                                       kIq4nlValues[b.z >> 4], kIq4nlValues[b.w >> 4]);
+                a0 += float(dot(w0, x0[i])) + float(dot(w1, x0[4 + i]));
+                b0 += float(dot(w0, x1[i])) + float(dot(w1, x1[4 + i]));
+            }
+            const float d = float(*(device const half*)blk) * float(ls - 32);
+            o0 += d * a0;
+            o1 += d * b0;
+            return;
+        }
+        default: {
+            o0 += dot_unit_half(type, row, u, x0);
+            o1 += dot_unit_half(type, row, u, x1);
+            return;
+        }
+    }
+}
+
+inline void dot_unit_half3(uint type, device const uchar* row, uint u,
+                           thread const half4* x0, thread const half4* x1, thread const half4* x2,
+                           thread float& o0, thread float& o1, thread float& o2) {
+    switch (type) {
+        case W_Q4_K: {
+            device const uchar* blk = row + (u >> 3) * 144;
+            const uint sub = u & 7;
+            float sc, mn;
+            q5k_scale_min(blk + 4, sub, sc, mn);
+            device const packed_uchar4* ql = (device const packed_uchar4*)(blk + 16 + (sub >> 1) * 32);
+            const uint shift = (sub & 1) * 4;
+            float qx0 = 0.0f, sx0 = 0.0f, qx1 = 0.0f, sx1 = 0.0f, qx2 = 0.0f, sx2 = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                const half4 q = half4((ql[i] >> shift) & 0xF);
+                qx0 += float(dot(q, x0[i])); qx1 += float(dot(q, x1[i])); qx2 += float(dot(q, x2[i]));
+                sx0 += float(x0[i].x + x0[i].y + x0[i].z + x0[i].w);
+                sx1 += float(x1[i].x + x1[i].y + x1[i].z + x1[i].w);
+                sx2 += float(x2[i].x + x2[i].y + x2[i].z + x2[i].w);
+            }
+            const float dsc = float(*(device const half*)blk) * sc;
+            const float dmn = float(*(device const half*)(blk + 2)) * mn;
+            o0 += dsc * qx0 - dmn * sx0; o1 += dsc * qx1 - dmn * sx1; o2 += dsc * qx2 - dmn * sx2;
+            return;
+        }
+        case W_Q5_K: {
+            device const uchar* blk = row + (u >> 4) * 176;
+            const uint within = u & 15;
+            const uint sub = within >> 1;
+            const uint l0 = (within & 1) * 16;
+            float sc, mn;
+            q5k_scale_min(blk + 4, sub, sc, mn);
+            device const packed_uchar4* qh = (device const packed_uchar4*)(blk + 16 + l0);
+            device const packed_uchar4* ql = (device const packed_uchar4*)(blk + 48 + (sub >> 1) * 32 + l0);
+            const uint shift = (sub & 1) * 4;
+            float qx0 = 0.0f, sx0 = 0.0f, qx1 = 0.0f, sx1 = 0.0f, qx2 = 0.0f, sx2 = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                const half4 q = half4(((ql[i] >> shift) & 0xF) | (((qh[i] >> sub) & 1) << 4));
+                qx0 += float(dot(q, x0[i])); qx1 += float(dot(q, x1[i])); qx2 += float(dot(q, x2[i]));
+                sx0 += float(x0[i].x + x0[i].y + x0[i].z + x0[i].w);
+                sx1 += float(x1[i].x + x1[i].y + x1[i].z + x1[i].w);
+                sx2 += float(x2[i].x + x2[i].y + x2[i].z + x2[i].w);
+            }
+            const float dsc = float(*(device const half*)blk) * sc;
+            const float dmn = float(*(device const half*)(blk + 2)) * mn;
+            o0 += dsc * qx0 - dmn * sx0; o1 += dsc * qx1 - dmn * sx1; o2 += dsc * qx2 - dmn * sx2;
+            return;
+        }
+        case W_Q6_K: {
+            device const uchar* blk = row + (u >> 3) * 210;
+            const uint sub = u & 7;
+            const uint half_idx = sub >> 2;
+            const uint quarter = sub & 3;
+            device const packed_uchar4* ql = (device const packed_uchar4*)(blk + half_idx * 64 + (quarter & 1) * 32);
+            device const packed_uchar4* qh = (device const packed_uchar4*)(blk + 128 + half_idx * 32);
+            device const char* sc = (device const char*)(blk + 192 + half_idx * 8 + quarter * 2);
+            const uint ql_shift = (quarter >> 1) * 4;
+            const uint qh_shift = quarter * 2;
+            float a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f, c0 = 0.0f, c1 = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                const half4 q = half4(short4(((ql[i] >> ql_shift) & 0xF) | (((qh[i] >> qh_shift) & 3) << 4)) - 32);
+                a0 += float(dot(q, x0[i])); b0 += float(dot(q, x1[i])); c0 += float(dot(q, x2[i]));
+            }
+            #pragma unroll
+            for (uint i = 4; i < 8; ++i) {
+                const half4 q = half4(short4(((ql[i] >> ql_shift) & 0xF) | (((qh[i] >> qh_shift) & 3) << 4)) - 32);
+                a1 += float(dot(q, x0[i])); b1 += float(dot(q, x1[i])); c1 += float(dot(q, x2[i]));
+            }
+            const float d = float(*(device const half*)(blk + 208));
+            const float s0 = float(sc[0]), s1 = float(sc[1]);
+            o0 += d * (s0 * a0 + s1 * a1); o1 += d * (s0 * b0 + s1 * b1); o2 += d * (s0 * c0 + s1 * c1);
+            return;
+        }
+        case W_IQ4_XS: {
+            device const uchar* blk = row + (u >> 3) * 136;
+            const uint ib = u & 7;
+            const uint sh = *(device const ushort*)(blk + 2);
+            const int ls = int((blk[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xFu) | int(((sh >> (2 * ib)) & 3u) << 4);
+            device const packed_uchar4* qs = (device const packed_uchar4*)(blk + 8 + 16 * ib);
+            float a0 = 0.0f, b0 = 0.0f, c0 = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                const uchar4 b = qs[i];
+                const half4 w0 = half4(kIq4nlValues[b.x & 15], kIq4nlValues[b.y & 15],
+                                       kIq4nlValues[b.z & 15], kIq4nlValues[b.w & 15]);
+                const half4 w1 = half4(kIq4nlValues[b.x >> 4], kIq4nlValues[b.y >> 4],
+                                       kIq4nlValues[b.z >> 4], kIq4nlValues[b.w >> 4]);
+                a0 += float(dot(w0, x0[i])) + float(dot(w1, x0[4 + i]));
+                b0 += float(dot(w0, x1[i])) + float(dot(w1, x1[4 + i]));
+                c0 += float(dot(w0, x2[i])) + float(dot(w1, x2[4 + i]));
+            }
+            const float d = float(*(device const half*)blk) * float(ls - 32);
+            o0 += d * a0; o1 += d * b0; o2 += d * c0;
+            return;
+        }
+        default: {
+            dot_unit_half2(type, row, u, x0, x1, 0.0f, 0.0f, o0, o1);
+            o2 += dot_unit_half(type, row, u, x2);
+            return;
+        }
+    }
+}
+
 inline float dot_unit(uint type, device const uchar* row, uint u, thread const float4* x) {
     switch (type) {
         case W_F32: return dot(((device const float4*)row)[u], x[0]);
@@ -382,10 +1278,53 @@ inline float dot_unit(uint type, device const uchar* row, uint u, thread const f
             return acc;
         }
         case W_Q8_0: return dot_unit_q8_0(row, u, x);
+        case W_Q4_K: return dot_unit_q4_k(row, u, x);
+        case W_Q6_K: return dot_unit_q6_k(row, u, x);
+        case W_IQ2_XS: return dot_unit_iq2_xs(row, u, x);
+        case W_IQ2_S: return dot_unit_iq2_s(row, u, x);
+        case W_IQ3_XXS: return dot_unit_iq3_xxs(row, u, x);
+        case W_IQ3_S: return dot_unit_iq3_s(row, u, x);
+        case W_IQ4_NL: return dot_unit_iq4_nl(row, u, x);
+        case W_IQ4_XS: return dot_unit_iq4_xs(row, u, x);
         case W_NVFP4: return dot_unit_nvfp4(row, u, x);
         case W_MXFP4: return dot_unit_mxfp4(row, u, x);
         default: return dot_unit_q5_k(row, u, x);
     }
+}
+
+inline void dot_unit_f2(uint type, device const uchar* row, uint u,
+                        thread const float4* x0, thread const float4* x1,
+                        thread float& o0, thread float& o1) {
+    if (type == W_Q8_0) {
+        device const uchar* blk = row + (u >> 2) * 34;
+        device const packed_char4* q = (device const packed_char4*)(blk + 2 + (u & 3) * 8);
+        const float4 w0 = float4(char4(q[0]));
+        const float4 w1 = float4(char4(q[1]));
+        const float d = float(*(device const half*)blk);
+        o0 += (dot(w0, x0[0]) + dot(w1, x0[1])) * d;
+        o1 += (dot(w0, x1[0]) + dot(w1, x1[1])) * d;
+        return;
+    }
+    o0 += dot_unit(type, row, u, x0);
+    o1 += dot_unit(type, row, u, x1);
+}
+
+inline void dot_unit_f3(uint type, device const uchar* row, uint u,
+                        thread const float4* x0, thread const float4* x1, thread const float4* x2,
+                        thread float& o0, thread float& o1, thread float& o2) {
+    if (type == W_Q8_0) {
+        device const uchar* blk = row + (u >> 2) * 34;
+        device const packed_char4* q = (device const packed_char4*)(blk + 2 + (u & 3) * 8);
+        const float4 w0 = float4(char4(q[0]));
+        const float4 w1 = float4(char4(q[1]));
+        const float d = float(*(device const half*)blk);
+        o0 += (dot(w0, x0[0]) + dot(w1, x0[1])) * d;
+        o1 += (dot(w0, x1[0]) + dot(w1, x1[1])) * d;
+        o2 += (dot(w0, x2[0]) + dot(w1, x2[1])) * d;
+        return;
+    }
+    dot_unit_f2(type, row, u, x0, x1, o0, o1);
+    o2 += dot_unit(type, row, u, x2);
 }
 
 enum GluOp : uint {

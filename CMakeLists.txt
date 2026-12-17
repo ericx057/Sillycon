@@ -15,7 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 cmake_minimum_required(VERSION 3.22)
-project(sillycon VERSION 0.1.0 LANGUAGES CXX OBJCXX)
+project(sillycon VERSION 0.2.0 LANGUAGES CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -45,11 +45,13 @@ find_library(METAL_FRAMEWORK Metal REQUIRED)
 find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
 
 set(KERNEL_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/kernels/quant_tables.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/kernels/quant.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/kernels/gemv.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/kernels/gemm.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/kernels/attention.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/kernels/ops.metal
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/kernels/qwen4.metal
 )
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${KERNEL_SOURCES})
 set(KERNEL_BUNDLE "")
@@ -86,6 +88,8 @@ set(SILLYCON_SOURCES
     src/model/weight_map.mm
     src/model/decoder.mm
     src/model/decoder_config.cpp
+    src/model/qwen4exp_config.cpp
+    src/model/qwen4exp.mm
     src/runtime/kv_cache.mm
     src/runtime/scheduler.mm
     src/runtime/speculative.mm
@@ -101,7 +105,7 @@ set(SILLYCON_SOURCES
 )
 
 add_library(sillycon_core STATIC ${SILLYCON_SOURCES})
-target_compile_definitions(sillycon_core PUBLIC SILLYCON_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(sillycon_core PUBLIC SILLYCON_VERSION="${PROJECT_VERSION}-beta.1")
 target_include_directories(sillycon_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(sillycon_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(sillycon_core PUBLIC
@@ -138,4 +142,5 @@ add_sillycon_test(test_skill_mcp tests/test_skill_mcp.cpp)
 add_sillycon_test(test_gguf_and_fused_kernels tests/test_gguf_and_fused_kernels.mm)
 add_sillycon_test(test_ring_buffer tests/test_ring_buffer.cpp)
 add_sillycon_test(test_runtime_kernels tests/test_runtime_kernels.mm)
+add_sillycon_test(test_qwen4exp_kernels tests/test_qwen4exp_kernels.mm)
 add_sillycon_test(test_prefix_cache tests/test_prefix_cache.cpp)

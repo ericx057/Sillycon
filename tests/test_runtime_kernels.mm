@@ -39,6 +39,7 @@ struct Gpu {
 
     Gpu() {
         auto l = KernelLibrary::create((__bridge void*)device, (__bridge void*)queue);
+        if (!l) fprintf(stderr, "KernelLibrary::create error: %s\n", l.error().message.c_str());
         REQUIRE(l);
         lib = std::move(l.value());
     }

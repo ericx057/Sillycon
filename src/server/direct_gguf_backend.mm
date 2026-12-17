@@ -19,6 +19,7 @@
 #include "sillycon/model/decoder.h"
 #include "sillycon/model/gguf_file.h"
 #include "sillycon/model/inkling2.h"
+#include "sillycon/model/qwen4exp.h"
 #include "sillycon/runtime/speculative.h"
 
 #include <algorithm>
@@ -197,6 +198,7 @@ Result<GenerationResult> run_generation(
     const SamplingParams& params,
     std::vector<uint32_t>& cached_tokens,
     Inkling2PrefixCacheState* prefix_state,
+    Qwen4ExpSnapshot* qwen4_snap,
     const ResidualToolRouter* residual_router,
     const std::function<void(const std::string& piece)>& on_stream) {
     auto prompt_tokens = tokenizer.encode(prompt, add_bos);
@@ -322,6 +324,22 @@ Result<GenerationResult> run_generation(
                 prefix_state->prefill_snap.ephemeral_kv.clear();
             }
         }
+    } else if constexpr (std::is_same_v<Runner, Qwen4ExpRunner>) {
+        const size_t p_len = prompt_tokens.size();
+        const size_t live_common = common_prefix_len(cached_tokens, prompt_tokens);
+        if (!cached_tokens.empty() && live_common == cached_tokens.size() && live_common < p_len) {
+            reuse = live_common;
+            cache_tier = "live";
+        } else if (qwen4_snap && qwen4_snap->prefix_len > 0 && qwen4_snap->prefix_len < p_len &&
+                   common_prefix_len(qwen4_snap->tokens, prompt_tokens) == qwen4_snap->prefix_len &&
+                   runner.restore_state(*qwen4_snap)) {
+            reuse = qwen4_snap->prefix_len;
+            cache_tier = "snap";
+        } else {
+            runner.reset();
+            cached_tokens.clear();
+            reuse = 0;
+        }
     } else {
         const size_t live_common = common_prefix_len(cached_tokens, prompt_tokens);
         reuse = std::min(live_common, prompt_tokens.size() - 1);
@@ -338,7 +356,8 @@ Result<GenerationResult> run_generation(
     if (reuse > 0) result.telemetry.prefix_cache_hits = 1;
 
     const bool sample_logits = params.temperature > 1e-5f;
-    const bool zero_copy_sample = sample_logits && std::is_same_v<Runner, Inkling2Runner>;
+    const bool zero_copy_sample =
+        sample_logits && (std::is_same_v<Runner, Inkling2Runner> || std::is_same_v<Runner, Qwen4ExpRunner>);
     std::vector<float> logits;
     std::vector<float>* lp = (sample_logits && !zero_copy_sample) ? &logits : nullptr;
     std::mt19937_64 rng(params.seed);
@@ -348,6 +367,9 @@ Result<GenerationResult> run_generation(
         if constexpr (std::is_same_v<Runner, Inkling2Runner>) {
             return sample_from_raw_logits(
                 runner.raw_logits(), runner.config().n_vocab, runner.config().logit_softcap, params, rng);
+        } else if constexpr (std::is_same_v<Runner, Qwen4ExpRunner>) {
+            return sample_from_raw_logits(
+                runner.raw_logits(), runner.config().n_vocab, 0.0f, params, rng);
         } else {
             return SpeculativeDecoder::sample_from_logits(logits, params, rng);
         }
@@ -395,6 +417,11 @@ Result<GenerationResult> run_generation(
     if constexpr (std::is_same_v<Runner, Inkling2Runner>) {
         if (prefix_state) {
             prefix_state->prefill_snap = runner.snapshot_ephemeral_state(prompt_tokens);
+        }
+    } else if constexpr (std::is_same_v<Runner, Qwen4ExpRunner>) {
+        if (qwen4_snap && prompt_tokens.size() >= 32 &&
+            (qwen4_snap->prefix_len == 0 || reuse == 0)) {
+            *qwen4_snap = runner.snapshot_state(prompt_tokens);
         }
     }
 
@@ -466,6 +493,46 @@ Result<GenerationResult> run_generation(
             break;
         }
 
+        if constexpr (std::is_same_v<Runner, Qwen4ExpRunner>) {
+            if (!sample_logits && step + 2 < max_gen) {
+                auto mtp_res = runner.step_mtp_greedy(next_tok, pos);
+                if (!mtp_res) {
+                    runner.reset();
+                    cached_tokens.clear();
+                    return mtp_res.error();
+                }
+                result.telemetry.gpu_ms += runner.last_timing().gpu_ms;
+                const auto& emitted = mtp_res.value();
+                cached_tokens.push_back(next_tok);
+                ++pos;
+                bool stopped = false;
+                for (size_t ei = 0; ei + 1 < emitted.size(); ++ei) {
+                    const uint32_t tok = emitted[ei];
+                    if (is_stop(tok)) {
+                        result.finish_reason = "stop";
+                        stopped = true;
+                        break;
+                    }
+                    result.token_ids.push_back(tok);
+                    std::string p = tokenizer.decode_token(tok);
+                    result.text += p;
+                    if (on_stream) on_stream(p);
+                    ++result.telemetry.generated_tokens;
+                    ++step;
+                    cached_tokens.push_back(tok);
+                    ++pos;
+                    if (step + 1 >= max_gen) {
+                        result.finish_reason = "length";
+                        stopped = true;
+                        break;
+                    }
+                }
+                if (stopped) break;
+                next_tok = emitted.back();
+                continue;
+            }
+        }
+
         auto step_res = runner.step(next_tok, pos++, lp);
         if (!step_res) {
             runner.reset();
@@ -496,6 +563,8 @@ Result<GenerationResult> run_generation(
 struct DirectGgufBackend::Impl {
     std::unique_ptr<Inkling2Runner> inkling2;
     std::unique_ptr<DecoderRunner> decoder;
+    std::unique_ptr<Qwen4ExpRunner> qwen4exp;
+    Qwen4ExpSnapshot qwen4_prefix_snap;
     std::vector<uint32_t> stop_ids;
     std::vector<uint32_t> cached_tokens;
     Inkling2PrefixCacheState prefix_state;
@@ -522,6 +591,20 @@ Result<DirectGgufInfo> DirectGgufBackend::inspect(const std::string& gguf_path) 
 
     if (info.arch == "inkling2_loop") {
         auto cfg = Inkling2Config::from_gguf(*f.value());
+        if (!cfg) return cfg.error();
+        info.n_layer = cfg.value().n_layer;
+        info.n_embd = cfg.value().n_embd;
+        info.n_ff = cfg.value().n_ff_exp;
+        info.n_head = cfg.value().n_head;
+        info.n_head_kv = cfg.value().n_head_kv;
+        info.head_dim = cfg.value().head_dim;
+        info.n_expert = cfg.value().n_expert;
+        info.n_expert_used = cfg.value().n_expert_used;
+        return info;
+    }
+
+    if (Qwen4ExpConfig::supports(info.arch)) {
+        auto cfg = Qwen4ExpConfig::from_gguf(*f.value());
         if (!cfg) return cfg.error();
         info.n_layer = cfg.value().n_layer;
         info.n_embd = cfg.value().n_embd;
@@ -570,6 +653,10 @@ Result<std::unique_ptr<DirectGgufBackend>> DirectGgufBackend::create(
         auto cfg = Inkling2Config::from_gguf(*f.value());
         if (!cfg) return cfg.error();
         vocab_fallback = cfg.value().n_vocab;
+    } else if (Qwen4ExpConfig::supports(arch)) {
+        auto cfg = Qwen4ExpConfig::from_gguf(*f.value());
+        if (!cfg) return cfg.error();
+        vocab_fallback = cfg.value().n_vocab;
     } else if (DecoderConfig::supports(arch)) {
         auto cfg = DecoderConfig::from_gguf(*f.value());
         if (!cfg) return cfg.error();
@@ -605,6 +692,10 @@ Result<std::unique_ptr<DirectGgufBackend>> DirectGgufBackend::create(
             ps.model_key.n_embd = cfg.n_embd;
             ps.user_start_token = backend->tokenizer_.token_id("<|message_user|>");
         }
+    } else if (Qwen4ExpConfig::supports(arch)) {
+        auto r = Qwen4ExpRunner::create(gguf_path, opts);
+        if (!r) return r.error();
+        backend->impl_->qwen4exp = std::move(r.value());
     } else {
         auto r = DecoderRunner::create(gguf_path, opts);
         if (!r) return r.error();
@@ -623,9 +714,12 @@ Result<GenerationResult> DirectGgufBackend::generate(
 
     Result<GenerationResult> res = impl_->inkling2
         ? run_generation(*impl_->inkling2, tokenizer_, impl_->stop_ids, impl_->add_bos, max_ctx_, req_id, prompt, params,
-                         impl_->cached_tokens, &impl_->prefix_state, impl_->residual_router.get(), on_stream)
-        : run_generation(*impl_->decoder, tokenizer_, impl_->stop_ids, impl_->add_bos, max_ctx_, req_id, prompt, params,
-                         impl_->cached_tokens, nullptr, nullptr, on_stream);
+                         impl_->cached_tokens, &impl_->prefix_state, nullptr, impl_->residual_router.get(), on_stream)
+        : impl_->qwen4exp
+            ? run_generation(*impl_->qwen4exp, tokenizer_, impl_->stop_ids, impl_->add_bos, max_ctx_, req_id, prompt, params,
+                             impl_->cached_tokens, nullptr, &impl_->qwen4_prefix_snap, nullptr, on_stream)
+            : run_generation(*impl_->decoder, tokenizer_, impl_->stop_ids, impl_->add_bos, max_ctx_, req_id, prompt, params,
+                             impl_->cached_tokens, nullptr, nullptr, nullptr, on_stream);
 
     if (res) {
         const auto& t = res.value().telemetry;

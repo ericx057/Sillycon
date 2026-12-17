@@ -36,15 +36,18 @@ struct Chunk {
 Result<std::vector<id<MTLBuffer>>> map_gguf_weights(id<MTLDevice> device, const GgufFile& file) {
     std::vector<id<MTLBuffer>> buffers;
     const uint64_t page = uint64_t(getpagesize());
-    const uint64_t max_len = device.maxBufferLength / page * page;
+    const uint64_t max_len = std::min<uint64_t>(device.maxBufferLength, 2ull << 30) / page * page;
     std::vector<const GgufTensor*> sorted;
-    for (const auto& [name, t] : file.tensors()) sorted.push_back(&t);
+    for (const auto& [name, t] : file.tensors()) {
+        if (t.split_index == 0 && name != "per_layer_token_embd.weight") sorted.push_back(&t);
+    }
     std::sort(sorted.begin(), sorted.end(), [](auto* a, auto* b) { return a->file_offset < b->file_offset; });
 
     std::vector<Chunk> chunks;
+    constexpr uint64_t kMaxGap = 4ull << 20;
     for (const auto* t : sorted) {
         const uint64_t t_end = t->file_offset + t->size_bytes;
-        if (!chunks.empty() && t_end - chunks.back().start <= max_len) {
+        if (!chunks.empty() && t->file_offset <= chunks.back().end + kMaxGap && t_end - chunks.back().start <= max_len) {
             chunks.back().end = std::max(chunks.back().end, t_end);
             continue;
         }
@@ -53,11 +56,11 @@ Result<std::vector<id<MTLBuffer>>> map_gguf_weights(id<MTLDevice> device, const 
         chunks.push_back({start, t_end});
     }
 
-    madvise(const_cast<uint8_t*>(file.data()), file.size(), MADV_WILLNEED);
     const uint64_t mapped = (file.size() + page - 1) / page * page;
     for (const auto& c : chunks) {
         const uint64_t len = std::min((c.end - c.start + page - 1) / page * page, mapped - c.start);
         void* ptr = const_cast<uint8_t*>(file.data()) + c.start;
+        madvise(ptr, len, MADV_WILLNEED);
         id<MTLBuffer> b = [device newBufferWithBytesNoCopy:ptr
                                                     length:len
                                                    options:MTLResourceStorageModeShared |
@@ -68,25 +71,29 @@ Result<std::vector<id<MTLBuffer>>> map_gguf_weights(id<MTLDevice> device, const 
     }
 
     const uint8_t* base = file.data();
-    const uint64_t total_size = file.size();
     constexpr uint64_t kParallelThreshold = 4ull << 20;
-    if (total_size >= kParallelThreshold) {
-        const size_t n_stripes = 8;
-        const uint64_t stripe = ((total_size + n_stripes - 1) / n_stripes + page - 1) / page * page;
-        std::atomic<uint8_t> acc{0};
-        std::atomic<uint8_t>* acc_ptr = &acc;
-        dispatch_apply(n_stripes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t s) {
-            const uint64_t beg = uint64_t(s) * stripe;
-            const uint64_t end = std::min(total_size, beg + stripe);
-            uint8_t local = 0;
-            for (uint64_t off = beg; off < end; off += page) local ^= base[off];
-            acc_ptr->fetch_xor(local, std::memory_order_relaxed);
-        });
-        (void)acc.load(std::memory_order_relaxed);
-    } else {
-        volatile uint8_t sink = 0;
-        for (uint64_t off = 0; off < total_size; off += page) sink ^= base[off];
-        (void)sink;
+    for (const auto& c : chunks) {
+        const uint64_t c_size = c.end - c.start;
+        if (c_size >= kParallelThreshold) {
+            const size_t n_stripes = 8;
+            const uint64_t stripe = ((c_size + n_stripes - 1) / n_stripes + page - 1) / page * page;
+            std::atomic<uint8_t> acc{0};
+            std::atomic<uint8_t>* acc_ptr = &acc;
+            const uint64_t c_start = c.start;
+            const uint64_t c_end = c.end;
+            dispatch_apply(n_stripes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t s) {
+                const uint64_t beg = c_start + uint64_t(s) * stripe;
+                const uint64_t end = std::min(c_end, beg + stripe);
+                uint8_t local = 0;
+                for (uint64_t off = beg; off < end; off += page) local ^= base[off];
+                acc_ptr->fetch_xor(local, std::memory_order_relaxed);
+            });
+            (void)acc.load(std::memory_order_relaxed);
+        } else {
+            volatile uint8_t sink = 0;
+            for (uint64_t off = c.start; off < c.end; off += page) sink ^= base[off];
+            (void)sink;
+        }
     }
     return buffers;
 }
@@ -99,6 +106,9 @@ Result<TensorRef> bind_tensor(const GgufFile& file, const std::vector<id<MTLBuff
         return t.error();
     }
     const GgufTensor& g = *t.value();
+    if (g.split_index != 0) {
+        return err(name + ": split tensor not mapped to GPU");
+    }
     const uint32_t type = uint32_t(g.type);
     if (std::find(allowed.begin(), allowed.end(), type) == allowed.end()) {
         return err(name + ": unsupported tensor type " + std::to_string(type));

@@ -45,6 +45,24 @@ enum class Kernel : uint8_t {
     Argmax,
     Copy,
     MoeGroup,
+    HcInit,
+    HcNorm,
+    HcScaleSilu,
+    HcPre,
+    HcPost,
+    HcPostNorm,
+    GdnConvSilu,
+    GdnStep,
+    GdnStepTiled,
+    GdnNormGate,
+    Qwen4QkvPrep,
+    PleGate,
+    PleDilatedConv,
+    ShexpGateAdd,
+    MoeShexpCombine,
+    HcUpPre,
+    MtpEhConcat,
+    Q6kToNvfp4,
     Count
 };
 
@@ -71,8 +89,18 @@ public:
     void dispatch_indirect(void* pipeline, const void* args, size_t len, void* indirect_buf, size_t indirect_offset,
                            Dim3 threads, bool barrier);
 
-    void gemv(const kargs::GemvDesc* descs, size_t count);
-    void gemv(std::initializer_list<kargs::GemvDesc> descs) { gemv(descs.begin(), descs.size()); }
+    void gemv(const kargs::GemvDesc* descs, size_t count, bool final_barrier = true);
+    void gemv(std::initializer_list<kargs::GemvDesc> descs, bool final_barrier = true) {
+        gemv(descs.begin(), descs.size(), final_barrier);
+    }
+    void gemv_dedup(const kargs::GemvDesc* descs, size_t count, bool final_barrier = true);
+    void gemv_dedup(std::initializer_list<kargs::GemvDesc> descs, bool final_barrier = true) {
+        gemv_dedup(descs.begin(), descs.size(), final_barrier);
+    }
+    void gemv2(const kargs::GemvDesc* descs, size_t count);
+    void gemv2(std::initializer_list<kargs::GemvDesc> descs) { gemv2(descs.begin(), descs.size()); }
+    void gemv3(const kargs::GemvDesc* descs, size_t count);
+    void gemv3(std::initializer_list<kargs::GemvDesc> descs) { gemv3(descs.begin(), descs.size()); }
     void gemm(const kargs::GemmDesc* descs, size_t count);
     void gemm(std::initializer_list<kargs::GemmDesc> descs) { gemm(descs.begin(), descs.size()); }
     void gemm_indirect(const kargs::GemmDesc* descs, size_t count, void* indirect_buf, size_t indirect_offset,
@@ -82,6 +110,7 @@ public:
         gemm_indirect(descs.begin(), descs.size(), indirect_buf, indirect_offset, bn);
     }
     void flush(void* wait_event = nullptr, uint64_t wait_value = 0);
+    void use_resource(void* mtl_buffer);
 
     void commit();
     Result<double> wait(bool spin = false);
@@ -110,6 +139,9 @@ public:
 
     [[nodiscard]] void* pipeline(Kernel k) const { return pipelines_[size_t(k)]; }
     [[nodiscard]] void* gemv_pipeline(uint32_t weight_type) const;
+    [[nodiscard]] void* gemv_dedup_pipeline(uint32_t weight_type) const;
+    [[nodiscard]] void* gemv2_pipeline(uint32_t weight_type) const;
+    [[nodiscard]] void* gemv3_pipeline(uint32_t weight_type) const;
     [[nodiscard]] void* gemm_pipeline(uint32_t weight_type, bool x_half = false) const;
     [[nodiscard]] void* gemm32_pipeline(uint32_t weight_type, bool x_half = false) const;
     [[nodiscard]] void* attn_prefill_pipeline(uint32_t head_dim) const;
@@ -126,12 +158,16 @@ private:
     void* queue_ = nullptr;
     void* event_ = nullptr;
     mutable uint64_t event_value_ = 0;
+    static constexpr size_t kMaxWeightType = 48;
     std::array<void*, size_t(Kernel::Count)> pipelines_{};
-    std::array<void*, std::size(kargs::kWeightTypes)> gemv_pipelines_{};
-    std::array<void*, std::size(kargs::kWeightTypes)> gemm_pipelines_{};
-    std::array<void*, std::size(kargs::kWeightTypes)> gemm32_pipelines_{};
-    std::array<void*, std::size(kargs::kWeightTypes)> gemm32h_pipelines_{};
-    std::array<void*, std::size(kargs::kWeightTypes)> gemmh_pipelines_{};
+    std::array<void*, kMaxWeightType> gemv_pipelines_{};
+    std::array<void*, kMaxWeightType> gemv_dedup_pipelines_{};
+    std::array<void*, kMaxWeightType> gemv2_pipelines_{};
+    std::array<void*, kMaxWeightType> gemv3_pipelines_{};
+    std::array<void*, kMaxWeightType> gemm_pipelines_{};
+    std::array<void*, kMaxWeightType> gemm32_pipelines_{};
+    std::array<void*, kMaxWeightType> gemm32h_pipelines_{};
+    std::array<void*, kMaxWeightType> gemmh_pipelines_{};
     std::array<void*, std::size(kargs::kAttnPrefillHeadDims)> attn_prefill_pipelines_{};
 };
 

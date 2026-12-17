@@ -182,9 +182,13 @@ kernel void k_gemm(constant GemmArgs& a [[buffer(0)]],
     device const uchar* wmat = d.w + ulong(mat) * d.mat_stride;
     const ulong rb = row_bytes(FC_WTYPE, d.cols);
 
+    const bool use_load32 = (FC_WTYPE == W_MXFP4 || FC_WTYPE == W_Q4_K || FC_WTYPE == W_Q5_K ||
+                             FC_WTYPE == W_Q6_K || FC_WTYPE == W_IQ2_XS || FC_WTYPE == W_IQ2_S ||
+                             FC_WTYPE == W_IQ3_XXS || FC_WTYPE == W_IQ3_S || FC_WTYPE == W_IQ4_NL ||
+                             FC_WTYPE == W_IQ4_XS);
     const bool loads_a = tid < GM_THREADS / 2;
     const uint lid = tid & (GM_THREADS / 2 - 1);
-    const uint lr = FC_WTYPE == W_MXFP4 ? (tid & 63) : (lid >> 1);
+    const uint lr = use_load32 ? (tid & 63) : (lid >> 1);
     const uint lc = lid & 1;
     const bool glu = (d.flags & GM_GLU) != 0;
     const uint ar = glu ? (lr & (GM_BM / 2 - 1)) : lr;
@@ -198,7 +202,7 @@ kernel void k_gemm(constant GemmArgs& a [[buffer(0)]],
     device const float4* xrow = (device const float4*)(d.x + ulong(xr) * d.x_stride + lk);
     device const half4* xrow_h = (device const half4*)((device const half*)d.x + ulong(xr) * d.x_stride + lk);
 
-    threadgroup half4* sa_w = (threadgroup half4*)(sa + gm_blk(lr, FC_WTYPE == W_MXFP4 ? 0 : lc * 16));
+    threadgroup half4* sa_w = (threadgroup half4*)(sa + gm_blk(lr, use_load32 ? 0 : lc * 16));
     threadgroup half4* sb_w = (threadgroup half4*)(sb + gm_blk(lt, lk));
     threadgroup half4* dst = loads_a ? sa_w : sb_w;
 
@@ -209,10 +213,10 @@ kernel void k_gemm(constant GemmArgs& a [[buffer(0)]],
     for (uint i = 0; i < 8; ++i) acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     for (uint k0 = 0; k0 < d.cols; k0 += GM_BK) {
-        if (FC_WTYPE == W_MXFP4) {
+        if (use_load32) {
             half4 tmp[8];
             if (tid < 64) {
-                load32_mxfp4_half(wrow, k0 >> 5, tmp);
+                load32_half(FC_WTYPE, wrow, k0 >> 5, tmp);
             } else if (!loads_a) {
                 {
                     const uint base4 = k0 >> 2;

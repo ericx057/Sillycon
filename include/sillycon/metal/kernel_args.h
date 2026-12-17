@@ -38,8 +38,27 @@ constexpr uint32_t kAttnThreads = 128;
 constexpr uint32_t kRouterMaxExperts = 1024;
 constexpr uint32_t kRouterMaxK = 64;
 
-enum WeightType : uint32_t { W_F32 = 0, W_F16 = 1, W_Q8_0 = 8, W_Q5_K = 13, W_BF16 = 30, W_MXFP4 = 39, W_NVFP4 = 40 };
-constexpr WeightType kWeightTypes[] = {W_F32, W_F16, W_Q8_0, W_Q5_K, W_BF16, W_MXFP4, W_NVFP4};
+enum WeightType : uint32_t {
+    W_F32 = 0,
+    W_F16 = 1,
+    W_Q8_0 = 8,
+    W_Q4_K = 12,
+    W_Q5_K = 13,
+    W_Q6_K = 14,
+    W_IQ2_XS = 17,
+    W_IQ3_XXS = 18,
+    W_IQ4_NL = 20,
+    W_IQ3_S = 21,
+    W_IQ2_S = 22,
+    W_IQ4_XS = 23,
+    W_BF16 = 30,
+    W_MXFP4 = 39,
+    W_NVFP4 = 40,
+};
+constexpr WeightType kWeightTypes[] = {
+    W_F32, W_F16, W_Q8_0, W_Q4_K, W_Q5_K, W_Q6_K, W_IQ2_XS, W_IQ3_XXS,
+    W_IQ4_NL, W_IQ3_S, W_IQ2_S, W_IQ4_XS, W_BF16, W_MXFP4, W_NVFP4,
+};
 enum HeadNormMode : uint32_t { HN_L2_CLIP = 0, HN_RMS = 1, HN_NONE = 2 };
 enum KvQuant : uint32_t { KVQ_NONE = 0, KVQ_ROTATE = 1, KVQ_TQ4 = 2 };
 enum RopeStyle : uint32_t { ROPE_NONE = 0, ROPE_NORMAL = 1, ROPE_NEOX = 2 };
@@ -332,6 +351,210 @@ struct CopyArgs {
     gpu_ptr x;
     gpu_ptr y;
     uint32_t n;
+};
+
+struct HcInitArgs {
+    gpu_ptr embd;
+    gpu_ptr res_hc;
+    uint32_t n_embd;
+    uint32_t hc;
+    uint32_t n_tok;
+    uint32_t _pad;
+};
+
+struct HcNormArgs {
+    gpu_ptr x;
+    gpu_ptr w;
+    gpu_ptr y;
+    gpu_ptr y_half;
+    uint32_t n_embd;
+    uint32_t hc;
+    uint32_t n_tok;
+    float eps;
+};
+
+struct HcScaleSiluArgs {
+    gpu_ptr buf;
+    gpu_ptr lo_half;
+    uint32_t hc_lr;
+    uint32_t stride;
+    uint32_t n_tok;
+    float scale;
+};
+
+struct HcPreArgs {
+    gpu_ptr xn;
+    gpu_ptr gate;
+    gpu_ptr out;
+    gpu_ptr out_half;
+    uint32_t n_embd;
+    uint32_t hc;
+    uint32_t n_tok;
+    float inv_hc;
+};
+
+struct HcPostArgs {
+    gpu_ptr res_hc;
+    gpu_ptr block_out;
+    gpu_ptr inject;
+    uint32_t n_embd;
+    uint32_t hc;
+    uint32_t n_tok;
+    uint32_t inject_stride;
+};
+
+struct HcPostNormArgs {
+    gpu_ptr res_hc;
+    gpu_ptr block_out;
+    gpu_ptr inject;
+    gpu_ptr norm_w;
+    gpu_ptr xn_out;
+    gpu_ptr xn_half;
+    uint32_t n_embd;
+    uint32_t hc;
+    uint32_t n_tok;
+    uint32_t inject_stride;
+    float eps;
+    uint32_t _pad;
+};
+
+struct GdnConvArgs {
+    gpu_ptr qkvz;
+    gpu_ptr conv_w;
+    gpu_ptr conv_state;
+    gpu_ptr conv_state_bak;
+    gpu_ptr out;
+    uint32_t conv_dim;
+    uint32_t qkvz_stride;
+    uint32_t kernel_size;
+    uint32_t n_tok;
+};
+
+struct GdnStepArgs {
+    gpu_ptr qkv_conv;
+    gpu_ptr qkvz;
+    gpu_ptr ba;
+    gpu_ptr ssm_dt;
+    gpu_ptr ssm_a;
+    gpu_ptr ssm_norm;
+    gpu_ptr state;
+    gpu_ptr state_bak;
+    gpu_ptr out;
+    gpu_ptr out_half;
+    uint32_t head_dim;
+    uint32_t n_k_heads;
+    uint32_t n_v_heads;
+    uint32_t conv_dim;
+    uint32_t qkvz_stride;
+    uint32_t n_tok;
+    float eps;
+    float scale;
+};
+
+struct Qwen4QkvPrepArgs {
+    gpu_ptr q_full;
+    gpu_ptr k_in;
+    gpu_ptr v_in;
+    gpu_ptr q_norm;
+    gpu_ptr k_norm;
+    gpu_ptr inv_freq;
+    gpu_ptr q_out;
+    gpu_ptr gate_out;
+    gpu_ptr k_cache;
+    gpu_ptr v_cache;
+    uint32_t n_head;
+    uint32_t n_head_kv;
+    uint32_t head_dim;
+    uint32_t n_rot;
+    uint32_t pos;
+    uint32_t n_tok;
+    float eps;
+    uint32_t _pad;
+};
+
+struct PleGateArgs {
+    gpu_ptr key;
+    gpu_ptr value;
+    gpu_ptr hidden;
+    gpu_ptr norm_key;
+    gpu_ptr norm_query;
+    gpu_ptr norm_conv;
+    gpu_ptr gated_out;
+    gpu_ptr conv_in;
+    uint32_t n_embd;
+    uint32_t hc;
+    uint32_t n_tok;
+    float eps;
+};
+
+struct PleConvArgs {
+    gpu_ptr conv_in;
+    gpu_ptr gated;
+    gpu_ptr conv_w_bf16;
+    gpu_ptr conv_state;
+    gpu_ptr conv_state_bak;
+    gpu_ptr res_hc;
+    uint32_t channels;
+    uint32_t kernel_size;
+    uint32_t dilation;
+    uint32_t n_tok;
+    uint32_t w_type;
+    uint32_t _pad;
+};
+
+struct ShexpGateAddArgs {
+    gpu_ptr cur;
+    gpu_ptr gate_w;
+    gpu_ptr shexp_out;
+    gpu_ptr moe_out;
+    uint32_t n_embd;
+    uint32_t n_tok;
+    uint32_t _pad[2];
+};
+
+struct MoeShexpCombineArgs {
+    gpu_ptr expert_out;
+    gpu_ptr expert_weights;
+    gpu_ptr cur;
+    gpu_ptr gate_w;
+    gpu_ptr shexp_out;
+    gpu_ptr out;
+    uint32_t n_embd;
+    uint32_t n_experts;
+    uint32_t n_tok;
+    uint32_t _pad;
+};
+
+struct HcUpPreArgs {
+    gpu_ptr w_up;
+    gpu_ptr lo;
+    gpu_ptr xn;
+    gpu_ptr out;
+    uint32_t n_embd;
+    uint32_t hc;
+    uint32_t hc_lr;
+    uint32_t lo_stride;
+    uint32_t n_tok;
+    uint32_t _pad;
+};
+
+struct MtpEhConcatArgs {
+    gpu_ptr embd;
+    gpu_ptr h_in;
+    gpu_ptr enorm;
+    gpu_ptr hnorm;
+    gpu_ptr eh_out;
+    uint32_t n_embd;
+    uint32_t hc;
+    uint32_t n_tok;
+    float eps;
+};
+
+struct Q6kToNvfp4Args {
+    gpu_ptr w_q6k;
+    gpu_ptr w_nvfp4;
+    uint32_t n_vocab;
+    uint32_t n_embd;
 };
 
 }  // namespace sillycon::kargs
