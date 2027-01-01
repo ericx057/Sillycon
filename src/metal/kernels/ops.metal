@@ -135,6 +135,9 @@ inline void head_norm_one(constant HeadNormDesc& d, uint head, uint tok, uint ti
     factor *= d.post_scale;
     if (d.tau_floor > 0.0f) factor *= 1.0f + d.tau_alpha * log(max(1.0f, float(pos + 1) / d.tau_floor));
     const uint half_rot = d.n_rot / 2;
+    const float neg_log2_base_over_nrot =
+        (d.rope_base > 0.0f && d.n_rot > 0u) ? (-log2(d.rope_base) * (2.0f / float(d.n_rot))) : 0.0f;
+    float rot_ss = 0.0f;
     for (uint p = tid; p < d.head_dim / 2; p += nt) {
         uint i0 = 2 * p, i1 = 2 * p + 1;
         bool rotate = d.rope_style != ROPE_NONE && p < half_rot;
@@ -158,7 +161,7 @@ inline void head_norm_one(constant HeadNormDesc& d, uint head, uint tok, uint ti
             if (d.rope_base == 0.0f && d.rope_freqs) {
                 theta = float(pos) * d.rope_freqs[p];
             } else {
-                theta = float(pos) * precise::pow(d.rope_base, -float(2 * p) / float(d.n_rot));
+                theta = float(pos) * precise::exp2(float(p) * neg_log2_base_over_nrot);
                 if (d.rope_freqs) theta /= d.rope_freqs[p];
             }
             float c;
@@ -174,6 +177,7 @@ inline void head_norm_one(constant HeadNormDesc& d, uint head, uint tok, uint ti
         if (d.tq != KVQ_NONE) {
             rot[i0] = v0 * tq_sign(i0);
             rot[i1] = v1 * tq_sign(i1);
+            if (d.tq == KVQ_TQ4) rot_ss = fma(v0, v0, fma(v1, v1, rot_ss));
         } else if (d.cache) {
             cache[base + i0] = half(v0);
             cache[base + i1] = half(v1);
@@ -186,11 +190,10 @@ inline void head_norm_one(constant HeadNormDesc& d, uint head, uint tok, uint ti
         for (uint i = tid; i < d.head_dim; i += nt) xt[base + i] = rot[i] * rn;
         return;
     }
-    float ss = 0.0f;
-    for (uint i = tid; i < d.head_dim; i += nt) ss += rot[i] * rot[i];
-    ss = tg_sum(ss, scratch, tid, nt);
-    const float s = sqrt(ss) / float(d.head_dim);
-    const float inv = s > 0.0f ? rn / s : 0.0f;
+    // Parseval's Theorem: ||H_n(S * v)||_2^2 == n * ||v||_2^2, avoiding post-FWHT shared-memory scan
+    const float pre_ss = tg_sum(rot_ss, scratch, tid, nt);
+    const float s = sqrt(pre_ss) * rn;
+    const float inv = pre_ss > 0.0f ? rsqrt(pre_ss) : 0.0f;
     device uchar* codes = (device uchar*)cache + ulong(head) * (d.head_dim / 2);
     for (uint p = tid; p < d.head_dim / 2; p += nt) {
         codes[p] = uchar(tq4_encode(rot[2 * p] * inv) | (tq4_encode(rot[2 * p + 1] * inv) << 4));
@@ -295,15 +298,33 @@ kernel void k_state_mix(constant MixArgs& a [[buffer(0)]],
     device const float* query = a.query + ulong(q) * a.n;
     device const float* raw = a.raw + off;
     const uint np = a.n_pre;
+    const bool vec4 = (a.n & 3u) == 0u;
     float part[NV] = {0.0f};
-    for (uint i = tid; i < a.n; i += nt) {
-        const float r = raw[i];
-        const float qv = query[i];
-        part[MIX_MAX_STATES] += r * r;
-        part[np] += r * qv;
-        #pragma unroll
-        for (uint b = 0; b < MIX_MAX_STATES - 1; ++b) {
-            if (b < np) part[b] += a.pre[b][off + i] * qv;
+    if (vec4) {
+        const uint n4 = a.n >> 2;
+        const ulong off4 = off >> 2;
+        device const float4* raw4 = (device const float4*)raw;
+        device const float4* q4 = (device const float4*)query;
+        for (uint i = tid; i < n4; i += nt) {
+            const float4 r = raw4[i];
+            const float4 qv = q4[i];
+            part[MIX_MAX_STATES] += dot(r, r);
+            part[np] += dot(r, qv);
+            #pragma unroll
+            for (uint b = 0; b < MIX_MAX_STATES - 1; ++b) {
+                if (b < np) part[b] += dot(((device const float4*)a.pre[b])[off4 + i], qv);
+            }
+        }
+    } else {
+        for (uint i = tid; i < a.n; i += nt) {
+            const float r = raw[i];
+            const float qv = query[i];
+            part[MIX_MAX_STATES] += r * r;
+            part[np] += r * qv;
+            #pragma unroll
+            for (uint b = 0; b < MIX_MAX_STATES - 1; ++b) {
+                if (b < np) part[b] += a.pre[b][off + i] * qv;
+            }
         }
     }
     #pragma unroll
@@ -327,20 +348,35 @@ kernel void k_state_mix(constant MixArgs& a [[buffer(0)]],
     }
     float l = 0.0f;
     for (uint b = 0; b <= np; ++b) {
-        sc[b] = exp(sc[b] - m);
+        sc[b] = exp2((sc[b] - m) * 1.4426950408889634f);
         l += sc[b];
     }
     const float inv_l = 1.0f / l;
     const float raw_w = sc[np] * raw_scale * inv_l;
     for (uint b = 0; b < np; ++b) sc[b] *= inv_l;
     device float* out = a.out[q] + off;
-    for (uint i = tid; i < a.n; i += nt) {
-        float v = raw_w * raw[i];
-        #pragma unroll
-        for (uint b = 0; b < MIX_MAX_STATES - 1; ++b) {
-            if (b < np) v += sc[b] * a.pre[b][off + i];
+    if (vec4) {
+        const uint n4 = a.n >> 2;
+        const ulong off4 = off >> 2;
+        device const float4* raw4 = (device const float4*)raw;
+        device float4* out4 = (device float4*)out;
+        for (uint i = tid; i < n4; i += nt) {
+            float4 v = raw_w * raw4[i];
+            #pragma unroll
+            for (uint b = 0; b < MIX_MAX_STATES - 1; ++b) {
+                if (b < np) v = fma(((device const float4*)a.pre[b])[off4 + i], sc[b], v);
+            }
+            out4[i] = v;
         }
-        out[i] = v;
+    } else {
+        for (uint i = tid; i < a.n; i += nt) {
+            float v = raw_w * raw[i];
+            #pragma unroll
+            for (uint b = 0; b < MIX_MAX_STATES - 1; ++b) {
+                if (b < np) v += sc[b] * a.pre[b][off + i];
+            }
+            out[i] = v;
+        }
     }
 }
 
@@ -376,10 +412,10 @@ kernel void k_router(constant RouterArgs& a [[buffer(0)]],
         float p;
         if (a.mode == GATE_SOFTMAX) {
             const float mx = simd_max(logit);
-            const float e = live ? exp(logit - mx) : 0.0f;
+            const float e = live ? exp2((logit - mx) * 1.4426950408889634f) : 0.0f;
             p = e / simd_sum(e);
         } else {
-            p = live ? 1.0f / (1.0f + exp(-logit)) : 0.0f;
+            p = live ? 1.0f / (1.0f + exp2(-logit * 1.4426950408889634f)) : 0.0f;
         }
         float my_sel = live ? p + (a.sel_bias ? a.sel_bias[tid] : 0.0f) : -INFINITY;
         float chosen[64];
@@ -428,10 +464,10 @@ kernel void k_router(constant RouterArgs& a [[buffer(0)]],
         mx = red_v[0];
         for (uint i = 1; i < nt / 32; ++i) mx = max(mx, red_v[i]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float e = live ? exp(logit - mx) : 0.0f;
+        const float e = live ? exp2((logit - mx) * 1.4426950408889634f) : 0.0f;
         p = e / tg_sum(e, scratch, tid, nt);
     } else {
-        p = live ? 1.0f / (1.0f + exp(-logit)) : 0.0f;
+        p = live ? 1.0f / (1.0f + exp2(-logit * 1.4426950408889634f)) : 0.0f;
     }
     float my_sel = live ? p + (a.sel_bias ? a.sel_bias[tid] : 0.0f) : -INFINITY;
 

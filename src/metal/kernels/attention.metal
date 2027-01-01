@@ -70,17 +70,19 @@ kernel void k_attn_decode(constant AttnArgs& a [[buffer(0)]],
     const uint pos = a.pos + z;
     const uint start = a.window && pos + 1 > a.window ? pos + 1 - a.window : a.start;
     device const float4* qp = (device const float4*)(a.q + (ulong(z) * a.n_head + h) * a.head_dim);
+    const float scale2 = a.scale * ATTN_LOG2E;
     for (uint i = 0; i < d4_iters; ++i) {
         const uint idx = lane + (i << 5);
-        q[i] = idx < d4 ? qp[idx] : float4(0.0f);
+        q[i] = idx < d4 ? (qp[idx] * scale2) : float4(0.0f);
     }
     device const float* coef = a.rel_coef ? a.rel_coef + (ulong(z) * a.n_head + h) * a.n_rel : nullptr;
-    const float scale2 = a.scale * ATTN_LOG2E;
 
     const uint n_pos = pos - start + 1;
     const uint per = (n_pos + a.n_split - 1) / a.n_split;
     const uint p_begin = start + split * per;
     const uint p_end = min(pos + 1, p_begin + per);
+    const uint step_mod = a.ring ? (ATTN_SG % a.ring) : ATTN_SG;
+    uint slot = a.ring ? ((p_begin + sg) % a.ring) : (p_begin + sg);
 
     float m = -INFINITY, l = 0.0f;
     float4 o[ATTN_MAX_D4];
@@ -88,15 +90,14 @@ kernel void k_attn_decode(constant AttnArgs& a [[buffer(0)]],
 
     if (a.kv_quant == 0) {
         for (uint p = p_begin + sg; p < p_end; p += ATTN_SG) {
-            const ulong slot = ulong(a.ring ? p % a.ring : p);
-            const ulong base = slot * kv_stride + kvh * a.head_dim;
+            const ulong base = ulong(slot) * kv_stride + kvh * a.head_dim;
             device const half4* kp = (device const half4*)(a.k_cache + base);
             float s = 0.0f;
             for (uint i = 0; i < d4_iters; ++i) {
                 const uint idx = lane + (i << 5);
                 if (idx < d4) s += dot(q[i], float4(kp[idx]));
             }
-            s = simd_sum(s) * scale2;
+            s = simd_sum(s);
             const uint dist = pos - p;
             if (coef && dist < a.rel_extent) {
                 device const float* rt = a.rel_table + dist * a.n_rel;
@@ -114,18 +115,19 @@ kernel void k_attn_decode(constant AttnArgs& a [[buffer(0)]],
             }
             l = fma(l, corr, pe);
             m = m_new;
+            slot += step_mod;
+            if (a.ring && slot >= a.ring) slot -= a.ring;
         }
     } else {
         for (uint p = p_begin + sg; p < p_end; p += ATTN_SG) {
-            const ulong slot = ulong(a.ring ? p % a.ring : p);
-            const ulong row = slot * a.n_head_kv + kvh;
+            const ulong row = ulong(slot) * a.n_head_kv + kvh;
             device const ushort* kq = (device const ushort*)((device const uchar*)a.k_cache + row * (a.head_dim >> 1));
             float s = 0.0f;
             for (uint i = 0; i < d4_iters; ++i) {
                 const uint idx = lane + (i << 5);
                 if (idx < d4) s += dot(q[i], tq4_decode4(kq[idx]));
             }
-            s = simd_sum(s) * scale2 * float(a.k_scale[row]);
+            s = simd_sum(s) * float(a.k_scale[row]);
             const uint dist = pos - p;
             if (coef && dist < a.rel_extent) {
                 device const float* rt = a.rel_table + dist * a.n_rel;
@@ -144,6 +146,8 @@ kernel void k_attn_decode(constant AttnArgs& a [[buffer(0)]],
             }
             l = fma(l, corr, pe);
             m = m_new;
+            slot += step_mod;
+            if (a.ring && slot >= a.ring) slot -= a.ring;
         }
     }
 
@@ -189,7 +193,7 @@ kernel void k_attn_decode(constant AttnArgs& a [[buffer(0)]],
         for (uint idx = tid; idx < d4; idx += ATTN_SG * 32) {
             float4 ot = (sm_o[0][idx] * c0 + sm_o[1][idx] * c1) + (sm_o[2][idx] * c2 + sm_o[3][idx] * c3);
             ot *= inv;
-            dst[idx] = gp ? ot / (1.0f + exp(-gp[idx])) : ot;
+            dst[idx] = gp ? ot / (1.0f + exp2(-gp[idx] * ATTN_LOG2E)) : ot;
         }
         return;
     }
@@ -263,6 +267,7 @@ kernel void k_attn_decode_gqa(constant AttnArgs& a [[buffer(0)]],
     const uint p_begin = start + split * per;
     const uint p_end = min(pos + 1, p_begin + per);
     const uint step2 = n_streams * 2u;
+    const uint step_mod = a.ring ? (n_streams % a.ring) : n_streams;
     uint slot = a.ring ? ((p_begin + stream_id) % a.ring) : (p_begin + stream_id);
 
     const bool split_has_rel = a.rel_coef != nullptr && (p_end > p_begin) && (pos < p_end - 1 + a.rel_extent);
@@ -270,8 +275,8 @@ kernel void k_attn_decode_gqa(constant AttnArgs& a [[buffer(0)]],
         if (!split_has_rel) {
             uint p = p_begin + stream_id;
             for (; p + n_streams < p_end; p += step2) {
-                uint slot1 = slot + n_streams;
-                if (a.ring) { while (slot1 >= a.ring) slot1 -= a.ring; }
+                uint slot1 = slot + step_mod;
+                if (a.ring && slot1 >= a.ring) slot1 -= a.ring;
                 const ulong base0 = ulong(slot) * kv_stride + kvh * a.head_dim;
                 const ulong base1 = ulong(slot1) * kv_stride + kvh * a.head_dim;
                 const float4 kv0 = lane_ok ? float4(((device const half4*)(a.k_cache + base0))[d_lane]) : float4(0.0f);
@@ -298,8 +303,8 @@ kernel void k_attn_decode_gqa(constant AttnArgs& a [[buffer(0)]],
                     l[g] = fma(l[g], corr, pe0 + pe1);
                     m[g] = m_new;
                 }
-                slot = slot1 + n_streams;
-                if (a.ring) { while (slot >= a.ring) slot -= a.ring; }
+                slot = slot1 + step_mod;
+                if (a.ring && slot >= a.ring) slot -= a.ring;
             }
             if (p < p_end) {
                 const ulong base = ulong(slot) * kv_stride + kvh * a.head_dim;
@@ -356,18 +361,16 @@ kernel void k_attn_decode_gqa(constant AttnArgs& a [[buffer(0)]],
                     l[g] = fma(l[g], corr, pe);
                     m[g] = m_new;
                 }
-                slot += n_streams;
-                if (a.ring) {
-                    while (slot >= a.ring) slot -= a.ring;
-                }
+                slot += step_mod;
+                if (a.ring && slot >= a.ring) slot -= a.ring;
             }
         }
     } else if (!split_has_rel) {
         const uint hd_half = a.head_dim >> 1;
         uint p = p_begin + stream_id;
         for (; p + n_streams < p_end; p += step2) {
-            uint slot1 = slot + n_streams;
-            if (a.ring) { while (slot1 >= a.ring) slot1 -= a.ring; }
+            uint slot1 = slot + step_mod;
+            if (a.ring && slot1 >= a.ring) slot1 -= a.ring;
             const ulong row0 = ulong(slot) * a.n_head_kv + kvh;
             const ulong row1 = ulong(slot1) * a.n_head_kv + kvh;
             const ushort kw0 = lane_ok ? ((device const ushort*)((device const uchar*)a.k_cache + row0 * hd_half))[d_lane] : 0;
@@ -402,8 +405,8 @@ kernel void k_attn_decode_gqa(constant AttnArgs& a [[buffer(0)]],
                 l[g] = fma(l[g], corr, pe0 + pe1);
                 m[g] = m_new;
             }
-            slot = slot1 + n_streams;
-            if (a.ring) { while (slot >= a.ring) slot -= a.ring; }
+            slot = slot1 + step_mod;
+            if (a.ring && slot >= a.ring) slot -= a.ring;
         }
         if (p < p_end) {
             const ulong row = ulong(slot) * a.n_head_kv + kvh;
@@ -433,8 +436,8 @@ kernel void k_attn_decode_gqa(constant AttnArgs& a [[buffer(0)]],
         const uint hd_half = a.head_dim >> 1;
         uint p = p_begin + stream_id;
         for (; p + n_streams < p_end; p += step2) {
-            uint slot1 = slot + n_streams;
-            if (a.ring) { while (slot1 >= a.ring) slot1 -= a.ring; }
+            uint slot1 = slot + step_mod;
+            if (a.ring && slot1 >= a.ring) slot1 -= a.ring;
             const ulong row0 = ulong(slot) * a.n_head_kv + kvh;
             const ulong row1 = ulong(slot1) * a.n_head_kv + kvh;
             const ushort kw0 = lane_ok ? ((device const ushort*)((device const uchar*)a.k_cache + row0 * hd_half))[d_lane] : 0;
@@ -492,8 +495,8 @@ kernel void k_attn_decode_gqa(constant AttnArgs& a [[buffer(0)]],
                 l[g] = fma(l[g], corr, pe0 + pe1);
                 m[g] = m_new;
             }
-            slot = slot1 + n_streams;
-            if (a.ring) { while (slot >= a.ring) slot -= a.ring; }
+            slot = slot1 + step_mod;
+            if (a.ring && slot >= a.ring) slot -= a.ring;
         }
         if (p < p_end) {
             const ulong row = ulong(slot) * a.n_head_kv + kvh;
@@ -847,7 +850,7 @@ kernel void k_attn_prefill(constant AttnArgs& a [[buffer(0)]],
                 v *= float4(tq_sign(d), tq_sign(d + 1), tq_sign(d + 2), tq_sign(d + 3)) * rn;
                 if (a.gate) {
                     const float4 g = *(device const float4*)(a.gate + row_idx * hd + d);
-                    v /= 1.0f + exp(-g);
+                    v /= 1.0f + exp2(-g * ATTN_LOG2E);
                 }
                 if (a.out_half) {
                     *(device half4*)((device half*)a.out + row_idx * hd + d) = half4(v);
@@ -860,7 +863,7 @@ kernel void k_attn_prefill(constant AttnArgs& a [[buffer(0)]],
                 v *= float2(tq_sign(d), tq_sign(d + 1)) * rn;
                 if (a.gate) {
                     const float2 g = *(device const float2*)(a.gate + row_idx * hd + d);
-                    v /= 1.0f + exp(-g);
+                    v /= 1.0f + exp2(-g * ATTN_LOG2E);
                 }
                 if (a.out_half) {
                     *(device half2*)((device half*)a.out + row_idx * hd + d) = half2(v);
@@ -871,7 +874,7 @@ kernel void k_attn_prefill(constant AttnArgs& a [[buffer(0)]],
                 const uint d = lane;
                 float v = fwht_simd1(sg_out[r * hd + d], lane) * tq_sign(d) * rn;
                 if (a.gate) {
-                    v /= 1.0f + exp(-a.gate[row_idx * hd + d]);
+                    v /= 1.0f + exp2(-a.gate[row_idx * hd + d] * ATTN_LOG2E);
                 }
                 if (a.out_half) {
                     ((device half*)a.out)[row_idx * hd + d] = half(v);
@@ -901,7 +904,7 @@ kernel void k_attn_prefill(constant AttnArgs& a [[buffer(0)]],
             if (k >= n_kt) break;
             const uint c = k * 8 + fn;
             float2 v = *(thread float2*)&o[k].thread_elements() * inv;
-            if (gp) v /= 1.0f + exp(-*(device const float2*)(gp + c));
+            if (gp) v /= 1.0f + exp2(-(*(device const float2*)(gp + c)) * ATTN_LOG2E);
             if (a.out_half) {
                 *(device half2*)((device half*)a.out + row_idx * hd + c) = half2(v);
             } else {
@@ -942,35 +945,62 @@ kernel void k_attn_reduce(constant AttnReduceArgs& a [[buffer(0)]],
     device const float* base = a.partial + ulong(h) * a.n_split * stride;
     threadgroup float sw[64];
     threadgroup float inv_l_tg;
-    if (tid == 0) {
+    // Parallel SIMD split-K max/exp2/sum reduction in first simdgroup (handles any n_split <= 64)
+    if (tid < 32u) {
         const float sink = a.sink ? a.sink[a.n_head ? h % a.n_head : h] : -INFINITY;
-        float m = sink;
-        for (uint s = 0; s < a.n_split; ++s) m = max(m, base[s * stride + a.head_dim]);
-        float l = a.sink ? exp2((sink - m) * ATTN_LOG2E) : 0.0f;
-        for (uint s = 0; s < a.n_split; ++s) {
+        float m_local = tid == 0u ? sink : -INFINITY;
+        for (uint s = tid; s < a.n_split; s += 32u) {
+            m_local = max(m_local, base[s * stride + a.head_dim]);
+        }
+        const float m = simd_max(m_local);
+        float l_local = (tid == 0u && a.sink) ? exp2((sink - m) * ATTN_LOG2E) : 0.0f;
+        for (uint s = tid; s < a.n_split; s += 32u) {
             const float ms = base[s * stride + a.head_dim];
             const float w = ms != -INFINITY ? exp2((ms - m) * ATTN_LOG2E) : 0.0f;
             sw[s] = w;
-            if (ms != -INFINITY) l += base[s * stride + a.head_dim + 1] * w;
+            if (ms != -INFINITY) l_local += base[s * stride + a.head_dim + 1] * w;
         }
-        inv_l_tg = l > 0.0f ? (1.0f / l) : 0.0f;
+        const float l = simd_sum(l_local);
+        if (tid == 0u) inv_l_tg = l > 0.0f ? (1.0f / l) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float rot[KV_MAX_HEAD_DIM];
     const float inv_l = inv_l_tg;
-    for (uint d = tid; d < a.head_dim; d += nt) {
-        float o = 0.0f;
-        for (uint s = 0; s < a.n_split; ++s) {
-            const float w = sw[s];
-            if (w != 0.0f) o = fma(base[s * stride + d], w, o);
+    if ((a.head_dim & 3u) == 0u) {
+        const uint d4 = a.head_dim >> 2;
+        const uint stride4 = stride >> 2;
+        device const float4* base4 = (device const float4*)base;
+        device float4* out4 = (device float4*)(a.out + ulong(h) * a.head_dim);
+        device const float4* gate4 = a.gate ? (device const float4*)(a.gate + ulong(h) * a.head_dim) : nullptr;
+        threadgroup float4* rot4 = (threadgroup float4*)rot;
+        for (uint i = tid; i < d4; i += nt) {
+            float4 o = float4(0.0f);
+            for (uint s = 0; s < a.n_split; ++s) {
+                const float w = sw[s];
+                if (w != 0.0f) o = fma(base4[s * stride4 + i], w, o);
+            }
+            o *= inv_l;
+            if (a.kv_quant) {
+                rot4[i] = o;
+            } else {
+                out4[i] = gate4 ? o / (1.0f + exp2(-gate4[i] * ATTN_LOG2E)) : o;
+            }
         }
-        o *= inv_l;
-        if (a.kv_quant) {
-            rot[d] = o;
-            continue;
+    } else {
+        for (uint d = tid; d < a.head_dim; d += nt) {
+            float o = 0.0f;
+            for (uint s = 0; s < a.n_split; ++s) {
+                const float w = sw[s];
+                if (w != 0.0f) o = fma(base[s * stride + d], w, o);
+            }
+            o *= inv_l;
+            if (a.kv_quant) {
+                rot[d] = o;
+                continue;
+            }
+            const uint i = h * a.head_dim + d;
+            a.out[i] = a.gate ? o / (1.0f + exp2(-a.gate[i] * ATTN_LOG2E)) : o;
         }
-        const uint i = h * a.head_dim + d;
-        a.out[i] = a.gate ? o / (1.0f + exp(-a.gate[i])) : o;
     }
     if (!a.kv_quant) return;
     tg_fwht(rot, a.head_dim, tid, nt);
@@ -978,6 +1008,6 @@ kernel void k_attn_reduce(constant AttnReduceArgs& a [[buffer(0)]],
     for (uint d = tid; d < a.head_dim; d += nt) {
         const uint i = h * a.head_dim + d;
         const float o = rot[d] * tq_sign(d) * rn;
-        a.out[i] = a.gate ? o / (1.0f + exp(-a.gate[i])) : o;
+        a.out[i] = a.gate ? o / (1.0f + exp2(-a.gate[i] * ATTN_LOG2E)) : o;
     }
 }

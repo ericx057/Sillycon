@@ -392,8 +392,8 @@ kernel void mf_fused_rmsnorm_gate_up_swiglu(
            << "        float su1 = has1 ? simd_sum(u1[m]) : 0.0f;\n"
            << "        if (lane == 0u) {\n"
            << "            uint base = m * p.inter_dim + row0;\n"
-           << "            Out[base] = half((sg0 / (1.0f + fast::exp(-sg0))) * su0);\n"
-           << "            if (has1) Out[base + 1u] = half((sg1 / (1.0f + fast::exp(-sg1))) * su1);\n"
+           << "            Out[base] = half((sg0 / (1.0f + fast::exp2(-sg0 * 1.4426950408889634f))) * su0);\n"
+           << "            if (has1) Out[base + 1u] = half((sg1 / (1.0f + fast::exp2(-sg1 * 1.4426950408889634f))) * su1);\n"
            << "        }\n    }\n}\n";
     } else {
         ss << "    uint row = tgp.x * 4u + sg;\n"
@@ -410,7 +410,7 @@ kernel void mf_fused_rmsnorm_gate_up_swiglu(
            << "        float sg_val = simd_sum(g_acc[m]);\n"
            << "        float su_val = simd_sum(u_acc[m]);\n"
            << "        if (lane == 0u) {\n"
-           << "            float silu = sg_val / (1.0f + fast::exp(-sg_val));\n"
+           << "            float silu = sg_val / (1.0f + fast::exp2(-sg_val * 1.4426950408889634f));\n"
            << "            Out[m * p.inter_dim + row] = half(silu * su_val);\n"
            << "        }\n    }\n}\n";
     }

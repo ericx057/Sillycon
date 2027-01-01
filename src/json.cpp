@@ -16,47 +16,75 @@
 
 #include "sillycon/json.h"
 
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <sstream>
+#include <cstring>
 
 namespace sillycon {
 
 namespace {
 
+constexpr std::array<uint8_t, 256> make_ws_lut() {
+    std::array<uint8_t, 256> t{};
+    t[static_cast<unsigned char>(' ')] = 1;
+    t[static_cast<unsigned char>('\t')] = 1;
+    t[static_cast<unsigned char>('\r')] = 1;
+    t[static_cast<unsigned char>('\n')] = 1;
+    return t;
+}
+
+constexpr std::array<int8_t, 256> make_hex_lut() {
+    std::array<int8_t, 256> t{};
+    for (auto& v : t) v = -1;
+    for (int c = '0'; c <= '9'; ++c) t[static_cast<size_t>(c)] = static_cast<int8_t>(c - '0');
+    for (int c = 'a'; c <= 'f'; ++c) t[static_cast<size_t>(c)] = static_cast<int8_t>(c - 'a' + 10);
+    for (int c = 'A'; c <= 'F'; ++c) t[static_cast<size_t>(c)] = static_cast<int8_t>(c - 'A' + 10);
+    return t;
+}
+
+constexpr std::array<uint8_t, 256> make_str_stop_lut() {
+    std::array<uint8_t, 256> t{};
+    for (size_t c = 0; c < 0x20u; ++c) t[c] = 1;
+    t[static_cast<unsigned char>('"')] = 1;
+    t[static_cast<unsigned char>('\\')] = 1;
+    return t;
+}
+
+constexpr auto kWsLut = make_ws_lut();
+constexpr auto kHexLut = make_hex_lut();
+constexpr auto kStrStopLut = make_str_stop_lut();
+constexpr char kHexDigits[16] = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                 '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
+
 class Parser {
 public:
     Parser(std::string_view input, size_t max_depth)
-        : input_(input), max_depth_(max_depth) {}
+        : data_(input.data()), size_(input.size()), max_depth_(max_depth) {}
 
     Result<JsonValue> parse() {
         skip_ws();
         auto val = parse_value(0);
         if (!val) return val;
         skip_ws();
-        if (pos_ != input_.size()) {
+        if (pos_ != size_) {
             return err("Unexpected trailing characters in JSON");
         }
         return val;
     }
 
 private:
-    void skip_ws() {
-        while (pos_ < input_.size()) {
-            char c = input_[pos_];
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                ++pos_;
-            } else {
-                break;
-            }
+    void skip_ws() noexcept {
+        while (pos_ < size_ && kWsLut[static_cast<unsigned char>(data_[pos_])]) {
+            ++pos_;
         }
     }
 
-    bool consume(std::string_view literal) {
-        if (input_.substr(pos_, literal.size()) == literal) {
-            pos_ += literal.size();
+    bool consume(const char* literal, size_t len) noexcept {
+        if (pos_ + len <= size_ && std::memcmp(data_ + pos_, literal, len) == 0) {
+            pos_ += len;
             return true;
         }
         return false;
@@ -65,9 +93,9 @@ private:
     Result<JsonValue> parse_value(size_t depth) {
         if (depth > max_depth_) return err("JSON nesting depth exceeded");
         skip_ws();
-        if (pos_ >= input_.size()) return err("Unexpected end of JSON");
+        if (pos_ >= size_) return err("Unexpected end of JSON");
 
-        char c = input_[pos_];
+        const char c = data_[pos_];
         if (c == '{') return parse_object(depth + 1);
         if (c == '[') return parse_array(depth + 1);
         if (c == '"') {
@@ -76,15 +104,15 @@ private:
             return JsonValue(std::move(s.value()));
         }
         if (c == 't') {
-            if (!consume("true")) return err("Invalid literal");
+            if (!consume("true", 4)) return err("Invalid literal");
             return JsonValue(true);
         }
         if (c == 'f') {
-            if (!consume("false")) return err("Invalid literal");
+            if (!consume("false", 5)) return err("Invalid literal");
             return JsonValue(false);
         }
         if (c == 'n') {
-            if (!consume("null")) return err("Invalid literal");
+            if (!consume("null", 4)) return err("Invalid literal");
             return JsonValue(nullptr);
         }
         if (c == '-' || (c >= '0' && c <= '9')) {
@@ -112,33 +140,44 @@ private:
     }
 
     Result<uint32_t> parse_hex4() {
-        if (pos_ + 4 > input_.size()) return err("Truncated unicode escape");
-        uint32_t v = 0;
-        for (int i = 0; i < 4; ++i) {
-            char c = input_[pos_++];
-            v <<= 4;
-            if (c >= '0' && c <= '9') v |= static_cast<uint32_t>(c - '0');
-            else if (c >= 'a' && c <= 'f') v |= static_cast<uint32_t>(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') v |= static_cast<uint32_t>(c - 'A' + 10);
-            else return err("Invalid hex digit in unicode escape");
-        }
-        return v;
+        if (pos_ + 4 > size_) return err("Truncated unicode escape");
+        const int8_t h0 = kHexLut[static_cast<unsigned char>(data_[pos_])];
+        const int8_t h1 = kHexLut[static_cast<unsigned char>(data_[pos_ + 1])];
+        const int8_t h2 = kHexLut[static_cast<unsigned char>(data_[pos_ + 2])];
+        const int8_t h3 = kHexLut[static_cast<unsigned char>(data_[pos_ + 3])];
+        if ((h0 | h1 | h2 | h3) < 0) return err("Invalid hex digit in unicode escape");
+        pos_ += 4;
+        return (static_cast<uint32_t>(h0) << 12) |
+               (static_cast<uint32_t>(h1) << 8) |
+               (static_cast<uint32_t>(h2) << 4) |
+               static_cast<uint32_t>(h3);
     }
 
     Result<std::string> parse_string() {
-        if (pos_ >= input_.size() || input_[pos_] != '"') return err("Expected '\"'");
+        if (pos_ >= size_ || data_[pos_] != '"') return err("Expected '\"'");
         ++pos_;
+
+        // Fast path: bulk scan unescaped prefix (handles ~98% of strings in a single memcpy).
+        const size_t start = pos_;
+        while (pos_ < size_ && !kStrStopLut[static_cast<unsigned char>(data_[pos_])]) {
+            ++pos_;
+        }
+        if (pos_ < size_ && data_[pos_] == '"') {
+            std::string out(data_ + start, pos_ - start);
+            ++pos_;
+            return out;
+        }
+
         std::string out;
-        while (pos_ < input_.size()) {
-            char c = input_[pos_++];
+        if (pos_ > start) out.append(data_ + start, pos_ - start);
+
+        while (pos_ < size_) {
+            const char c = data_[pos_++];
             if (c == '"') return out;
             if (static_cast<unsigned char>(c) < 0x20u) return err("Unescaped control character");
-            if (c != '\\') {
-                out.push_back(c);
-                continue;
-            }
-            if (pos_ >= input_.size()) return err("Unterminated escape sequence");
-            char esc = input_[pos_++];
+            // c must be '\\'
+            if (pos_ >= size_) return err("Unterminated escape sequence");
+            const char esc = data_[pos_++];
             switch (esc) {
                 case '"': out.push_back('"'); break;
                 case '\\': out.push_back('\\'); break;
@@ -153,7 +192,7 @@ private:
                     if (!cp) return cp.error();
                     uint32_t code = cp.value();
                     if (code >= 0xD800u && code <= 0xDBFFu) {
-                        if (pos_ + 2 > input_.size() || input_[pos_] != '\\' || input_[pos_ + 1] != 'u') {
+                        if (pos_ + 2 > size_ || data_[pos_] != '\\' || data_[pos_ + 1] != 'u') {
                             return err("Missing low surrogate");
                         }
                         pos_ += 2;
@@ -170,51 +209,70 @@ private:
                 default:
                     return err("Invalid escape character");
             }
+
+            const size_t chunk = pos_;
+            while (pos_ < size_ && !kStrStopLut[static_cast<unsigned char>(data_[pos_])]) {
+                ++pos_;
+            }
+            if (pos_ > chunk) out.append(data_ + chunk, pos_ - chunk);
         }
         return err("Unterminated string");
     }
 
     Result<JsonValue> parse_number() {
-        size_t start = pos_;
-        if (input_[pos_] == '-') ++pos_;
-        if (pos_ >= input_.size()) return err("Invalid number");
+        const size_t start = pos_;
+        if (data_[pos_] == '-') ++pos_;
+        if (pos_ >= size_) return err("Invalid number");
 
-        if (input_[pos_] == '0') {
+        if (data_[pos_] == '0') {
             ++pos_;
-        } else if (input_[pos_] >= '1' && input_[pos_] <= '9') {
-            while (pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9') ++pos_;
+        } else if (data_[pos_] >= '1' && data_[pos_] <= '9') {
+            while (pos_ < size_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
         } else {
             return err("Invalid number format");
         }
 
         bool is_float = false;
-        if (pos_ < input_.size() && input_[pos_] == '.') {
+        if (pos_ < size_ && data_[pos_] == '.') {
             is_float = true;
             ++pos_;
-            if (pos_ >= input_.size() || input_[pos_] < '0' || input_[pos_] > '9') {
+            if (pos_ >= size_ || data_[pos_] < '0' || data_[pos_] > '9') {
                 return err("Expected digit after decimal point");
             }
-            while (pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9') ++pos_;
+            while (pos_ < size_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
         }
-        if (pos_ < input_.size() && (input_[pos_] == 'e' || input_[pos_] == 'E')) {
+        if (pos_ < size_ && (data_[pos_] == 'e' || data_[pos_] == 'E')) {
             is_float = true;
             ++pos_;
-            if (pos_ < input_.size() && (input_[pos_] == '+' || input_[pos_] == '-')) ++pos_;
-            if (pos_ >= input_.size() || input_[pos_] < '0' || input_[pos_] > '9') {
+            if (pos_ < size_ && (data_[pos_] == '+' || data_[pos_] == '-')) ++pos_;
+            if (pos_ >= size_ || data_[pos_] < '0' || data_[pos_] > '9') {
                 return err("Expected exponent digits");
             }
-            while (pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9') ++pos_;
+            while (pos_ < size_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
         }
 
-        std::string_view token = input_.substr(start, pos_ - start);
+        const char* tok_ptr = data_ + start;
+        const size_t tok_len = pos_ - start;
         if (!is_float) {
             int64_t iv = 0;
-            auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), iv);
-            if (ec == std::errc() && ptr == token.data() + token.size()) {
+            auto [ptr, ec] = std::from_chars(tok_ptr, tok_ptr + tok_len, iv);
+            if (ec == std::errc() && ptr == tok_ptr + tok_len) {
                 return JsonValue(iv);
             }
         }
-        std::string buf(token);
+        // Stack-buffered strtod avoids heap allocation for normal float literals.
+        char stack_buf[128];
+        if (tok_len < sizeof(stack_buf)) {
+            std::memcpy(stack_buf, tok_ptr, tok_len);
+            stack_buf[tok_len] = '\0';
+            char* end_ptr = nullptr;
+            double dv = std::strtod(stack_buf, &end_ptr);
+            if (end_ptr != stack_buf + tok_len || !std::isfinite(dv)) {
+                return err("Out-of-range numeric literal");
+            }
+            return JsonValue(dv);
+        }
+        std::string buf(tok_ptr, tok_len);
         char* end_ptr = nullptr;
         double dv = std::strtod(buf.c_str(), &end_ptr);
         if (end_ptr != buf.c_str() + buf.size() || !std::isfinite(dv)) {
@@ -227,7 +285,7 @@ private:
         ++pos_;
         JsonValue::Array arr;
         skip_ws();
-        if (pos_ < input_.size() && input_[pos_] == ']') {
+        if (pos_ < size_ && data_[pos_] == ']') {
             ++pos_;
             return JsonValue(std::move(arr));
         }
@@ -236,12 +294,12 @@ private:
             if (!item) return item;
             arr.push_back(std::move(item.value()));
             skip_ws();
-            if (pos_ >= input_.size()) return err("Unterminated array");
-            if (input_[pos_] == ']') {
+            if (pos_ >= size_) return err("Unterminated array");
+            if (data_[pos_] == ']') {
                 ++pos_;
                 return JsonValue(std::move(arr));
             }
-            if (input_[pos_] != ',') return err("Expected ',' or ']' in array");
+            if (data_[pos_] != ',') return err("Expected ',' or ']' in array");
             ++pos_;
         }
     }
@@ -250,7 +308,7 @@ private:
         ++pos_;
         JsonValue::Object obj;
         skip_ws();
-        if (pos_ < input_.size() && input_[pos_] == '}') {
+        if (pos_ < size_ && data_[pos_] == '}') {
             ++pos_;
             return JsonValue(std::move(obj));
         }
@@ -259,66 +317,75 @@ private:
             auto key = parse_string();
             if (!key) return key.error();
             skip_ws();
-            if (pos_ >= input_.size() || input_[pos_] != ':') return err("Expected ':' in object");
+            if (pos_ >= size_ || data_[pos_] != ':') return err("Expected ':' in object");
             ++pos_;
             auto val = parse_value(depth);
             if (!val) return val;
             obj.insert_or_assign(std::move(key.value()), std::move(val.value()));
             skip_ws();
-            if (pos_ >= input_.size()) return err("Unterminated object");
-            if (input_[pos_] == '}') {
+            if (pos_ >= size_) return err("Unterminated object");
+            if (data_[pos_] == '}') {
                 ++pos_;
                 return JsonValue(std::move(obj));
             }
-            if (input_[pos_] != ',') return err("Expected ',' or '}' in object");
+            if (data_[pos_] != ',') return err("Expected ',' or '}' in object");
             ++pos_;
         }
     }
 
-    std::string_view input_;
+    const char* data_;
+    size_t size_;
     size_t max_depth_;
     size_t pos_ = 0;
 };
 
 void escape_json_string(const std::string& s, std::string& out) {
     out.push_back('"');
-    for (unsigned char c : s) {
+    const char* ptr = s.data();
+    const size_t n = s.size();
+    size_t chunk_start = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(ptr[i]);
+        if (!kStrStopLut[c]) continue;
+        if (i > chunk_start) out.append(ptr + chunk_start, i - chunk_start);
         switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20u) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
+            case '"': out.append("\\\"", 2); break;
+            case '\\': out.append("\\\\", 2); break;
+            case '\b': out.append("\\b", 2); break;
+            case '\f': out.append("\\f", 2); break;
+            case '\n': out.append("\\n", 2); break;
+            case '\r': out.append("\\r", 2); break;
+            case '\t': out.append("\\t", 2); break;
+            default: {
+                char buf[6] = {'\\', 'u', '0', '0', kHexDigits[c >> 4], kHexDigits[c & 0xFu]};
+                out.append(buf, 6);
+                break;
+            }
         }
+        chunk_start = i + 1;
     }
+    if (chunk_start < n) out.append(ptr + chunk_start, n - chunk_start);
     out.push_back('"');
 }
 
 void dump_impl(const JsonValue& val, std::string& out) {
     if (val.is_null()) {
-        out += "null";
+        out.append("null", 4);
     } else if (val.is_bool()) {
-        out += val.as_bool() ? "true" : "false";
+        if (val.as_bool()) out.append("true", 4);
+        else out.append("false", 5);
     } else if (val.is_int()) {
-        out += std::to_string(val.as_int());
+        char buf[32];
+        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val.as_int());
+        if (ec == std::errc()) out.append(buf, static_cast<size_t>(ptr - buf));
     } else if (val.is_double()) {
         double d = val.as_double();
         if (!std::isfinite(d)) {
-            out += "null";
+            out.append("null", 4);
         } else {
             char buf[64];
-            std::snprintf(buf, sizeof(buf), "%.17g", d);
-            out += buf;
+            int len = std::snprintf(buf, sizeof(buf), "%.17g", d);
+            if (len > 0) out.append(buf, static_cast<size_t>(len));
         }
     } else if (val.is_string()) {
         escape_json_string(val.as_string(), out);
@@ -352,10 +419,10 @@ void dump_pretty_impl(const JsonValue& val, std::string& out, int indent, int de
     if (val.is_array()) {
         const auto& arr = val.as_array();
         if (arr.empty()) {
-            out += "[]";
+            out.append("[]", 2);
             return;
         }
-        out += "[\n";
+        out.append("[\n", 2);
         for (size_t i = 0; i < arr.size(); ++i) {
             append_indent(out, (depth + 1) * indent);
             dump_pretty_impl(arr[i], out, indent, depth + 1);
@@ -367,15 +434,15 @@ void dump_pretty_impl(const JsonValue& val, std::string& out, int indent, int de
     } else if (val.is_object()) {
         const auto& obj = val.as_object();
         if (obj.empty()) {
-            out += "{}";
+            out.append("{}", 2);
             return;
         }
-        out += "{\n";
+        out.append("{\n", 2);
         size_t i = 0;
         for (const auto& [k, v] : obj) {
             append_indent(out, (depth + 1) * indent);
             escape_json_string(k, out);
-            out += ": ";
+            out.append(": ", 2);
             dump_pretty_impl(v, out, indent, depth + 1);
             if (++i < obj.size()) out.push_back(',');
             out.push_back('\n');
@@ -391,12 +458,14 @@ void dump_pretty_impl(const JsonValue& val, std::string& out, int indent, int de
 
 std::string JsonValue::dump() const {
     std::string out;
+    out.reserve(64);
     dump_impl(*this, out);
     return out;
 }
 
 std::string JsonValue::dump_pretty(int indent) const {
     std::string out;
+    out.reserve(128);
     dump_pretty_impl(*this, out, indent < 0 ? 0 : indent, 0);
     return out;
 }

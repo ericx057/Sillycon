@@ -18,6 +18,7 @@
 
 #include "sillycon/types.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -46,15 +47,32 @@ public:
     [[nodiscard]] uint32_t bos_id() const { return bos_id_; }
     [[nodiscard]] uint32_t eos_id() const { return eos_id_; }
     [[nodiscard]] bool has_token(const std::string& token) const {
-        return token_to_id_.find(token) != token_to_id_.end();
+        return token_to_id_.find(std::string_view(token)) != token_to_id_.end();
     }
     [[nodiscard]] std::optional<uint32_t> token_id(const std::string& token) const {
-        auto it = token_to_id_.find(token);
+        auto it = token_to_id_.find(std::string_view(token));
         if (it == token_to_id_.end()) return std::nullopt;
         return it->second;
     }
 
 private:
+    struct TransparentStringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept {
+            uint64_t h = 14695981039346656037ULL;
+            for (unsigned char c : sv) {
+                h ^= c;
+                h *= 1099511628211ULL;
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+
+    struct TransparentStringEqual {
+        using is_transparent = void;
+        bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+    };
+
     struct MergeSlot {
         uint64_t hash = 0;
         uint32_t off = 0;
@@ -63,14 +81,18 @@ private:
     };
 
     void build_merge_table(const std::vector<std::string>& merges);
+    void build_special_index();
     [[nodiscard]] bool find_merge_rank(std::string_view a, std::string_view b, uint32_t& out_rank) const noexcept;
-    std::vector<uint32_t> encode_segment(const std::string& segment) const;
+    void encode_segment_into(std::string_view segment, std::vector<uint32_t>& out) const;
+    void append_decoded_token(uint32_t token_id, std::string& out) const;
 
-    std::unordered_map<std::string, uint32_t> token_to_id_;
+    std::unordered_map<std::string, uint32_t, TransparentStringHash, TransparentStringEqual> token_to_id_;
     std::vector<std::string> id_to_token_;
     std::string merge_arena_;
     std::vector<MergeSlot> merge_table_;
     std::vector<std::pair<std::string, uint32_t>> special_tokens_;
+    std::array<std::vector<uint32_t>, 256> special_by_first_byte_;
+    bool has_special_tokens_ = false;
     std::vector<bool> is_special_;
     bool uses_gpt2_bytes_ = false;
     uint32_t bos_id_ = 1;

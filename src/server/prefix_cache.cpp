@@ -79,10 +79,15 @@ uint64_t compute_payload_checksum(const std::vector<uint32_t>& tokens, const std
 }
 
 std::string to_hex128(uint64_t hi, uint64_t lo) {
-    char buf[33];
-    std::snprintf(buf, sizeof(buf), "%016llx%016llx",
-                  static_cast<unsigned long long>(hi),
-                  static_cast<unsigned long long>(lo));
+    static constexpr char kHex[16] = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                      '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
+    char buf[32];
+    for (int i = 15; i >= 0; --i) {
+        buf[i] = kHex[hi & 0xFu];
+        hi >>= 4;
+        buf[16 + i] = kHex[lo & 0xFu];
+        lo >>= 4;
+    }
     return std::string(buf, 32);
 }
 

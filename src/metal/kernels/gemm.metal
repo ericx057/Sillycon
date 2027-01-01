@@ -151,9 +151,14 @@ kernel void k_gemm(constant GemmArgs& a [[buffer(0)]],
                    uint2 tgp [[threadgroup_position_in_grid]],
                    uint tid [[thread_index_in_threadgroup]],
                    uint sg [[simdgroup_index_in_threadgroup]]) {
+    // 16 KB threadgroup buffer: aliases two 8 KB ping-pong (sa, sb) stages during K-loop,
+    // then stores the 64x64 float output tile in the epilogue (zero extra SRAM).
     threadgroup float shared[GM_BM * GM_BN];
-    threadgroup half* sa = (threadgroup half*)shared;
-    threadgroup half* sb = sa + GM_BM * GM_BK;
+    constexpr uint STAGE_HALFS = (GM_BM + GM_BN) * GM_BK;
+    threadgroup half* sa0 = (threadgroup half*)shared;
+    threadgroup half* sb0 = sa0 + GM_BM * GM_BK;
+    threadgroup half* sa1 = sa0 + STAGE_HALFS;
+    threadgroup half* sb1 = sa1 + GM_BM * GM_BK;
 
     uint di = 0;
     while (di + 1 < a.n_desc && tgp.x >= a.d[di + 1].tile0) ++di;
@@ -202,9 +207,8 @@ kernel void k_gemm(constant GemmArgs& a [[buffer(0)]],
     device const float4* xrow = (device const float4*)(d.x + ulong(xr) * d.x_stride + lk);
     device const half4* xrow_h = (device const half4*)((device const half*)d.x + ulong(xr) * d.x_stride + lk);
 
-    threadgroup half4* sa_w = (threadgroup half4*)(sa + gm_blk(lr, use_load32 ? 0 : lc * 16));
-    threadgroup half4* sb_w = (threadgroup half4*)(sb + gm_blk(lt, lk));
-    threadgroup half4* dst = loads_a ? sa_w : sb_w;
+    const uint sa_off = gm_blk(lr, use_load32 ? 0 : lc * 16);
+    const uint sb_off = gm_blk(lt, lk);
 
     const uint sr = (sg & 1) * 32, sc = (sg >> 1) * 16;
     const uint live = t0 + sc >= n_tok ? 0 : (t0 + sc + 8 >= n_tok ? 1 : 2);
@@ -212,45 +216,97 @@ kernel void k_gemm(constant GemmArgs& a [[buffer(0)]],
     #pragma unroll
     for (uint i = 0; i < 8; ++i) acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    for (uint k0 = 0; k0 < d.cols; k0 += GM_BK) {
+    if (d.cols > 0u) {
+        // Prologue: stage tile k0 = 0 into buffer 0
         if (use_load32) {
-            half4 tmp[8];
             if (tid < 64) {
-                load32_half(FC_WTYPE, wrow, k0 >> 5, tmp);
+                half4 tmp[8];
+                load32_half(FC_WTYPE, wrow, 0u, tmp);
+                gm_store8_h((threadgroup half4*)(sa0 + sa_off), tmp, true);
             } else if (!loads_a) {
-                {
-                    const uint base4 = k0 >> 2;
-                    #pragma unroll
-                    for (uint i = 0; i < 4; ++i) tmp[i] = FC_XHALF ? xrow_h[base4 + i] : half4(xrow[base4 + i]);
-                }
+                threadgroup half4* sb_w = (threadgroup half4*)(sb0 + sb_off);
+                sb_w[0] = FC_XHALF ? xrow_h[0] : half4(xrow[0]);
+                sb_w[1] = FC_XHALF ? xrow_h[1] : half4(xrow[1]);
+                sb_w[16] = FC_XHALF ? xrow_h[2] : half4(xrow[2]);
+                sb_w[17] = FC_XHALF ? xrow_h[3] : half4(xrow[3]);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid < 64) {
-                gm_store8_h(sa_w, tmp, true);
-            } else if (!loads_a) {
-                sb_w[0] = tmp[0];
-                sb_w[1] = tmp[1];
-                sb_w[16] = tmp[2];
-                sb_w[17] = tmp[3];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
             half4 h[4];
             if (loads_a) {
-                gm_load_a(wrow, k0, lc, h);
+                gm_load_a(wrow, 0u, lc, h);
+                gm_store4h((threadgroup half4*)(sa0 + sa_off), h);
             } else {
-                const uint base4 = k0 >> 2;
                 #pragma unroll
-                for (uint i = 0; i < 4; ++i) h[i] = FC_XHALF ? xrow_h[base4 + i] : half4(xrow[base4 + i]);
+                for (uint i = 0; i < 4; ++i) h[i] = FC_XHALF ? xrow_h[i] : half4(xrow[i]);
+                gm_store4h((threadgroup half4*)(sb0 + sb_off), h);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            gm_store4h(dst, h);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (live == 2) {
-            gm_mma(acc, sa, sb, sr, sc);
-        } else if (live == 1) {
-            gm_mma<1>(acc, sa, sb, sr, sc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Software-pipelined ping-pong main loop: 1 barrier per K-tile, overlaps next load with current MMA
+        uint stage = 0u;
+        for (uint k0 = 0; k0 < d.cols; k0 += GM_BK) {
+            const uint next_k = k0 + GM_BK;
+            const bool has_next = next_k < d.cols;
+            threadgroup half* sa_cur = stage ? sa1 : sa0;
+            threadgroup half* sb_cur = stage ? sb1 : sb0;
+            threadgroup half* sa_nxt = stage ? sa0 : sa1;
+            threadgroup half* sb_nxt = stage ? sb0 : sb1;
+
+            if (use_load32) {
+                half4 tmp[8];
+                if (has_next) {
+                    if (tid < 64) {
+                        load32_half(FC_WTYPE, wrow, next_k >> 5, tmp);
+                    } else if (!loads_a) {
+                        const uint base4 = next_k >> 2;
+                        #pragma unroll
+                        for (uint i = 0; i < 4; ++i) tmp[i] = FC_XHALF ? xrow_h[base4 + i] : half4(xrow[base4 + i]);
+                    }
+                }
+                if (live == 2) {
+                    gm_mma(acc, sa_cur, sb_cur, sr, sc);
+                } else if (live == 1) {
+                    gm_mma<1>(acc, sa_cur, sb_cur, sr, sc);
+                }
+                if (has_next) {
+                    if (tid < 64) {
+                        gm_store8_h((threadgroup half4*)(sa_nxt + sa_off), tmp, true);
+                    } else if (!loads_a) {
+                        threadgroup half4* sb_w = (threadgroup half4*)(sb_nxt + sb_off);
+                        sb_w[0] = tmp[0];
+                        sb_w[1] = tmp[1];
+                        sb_w[16] = tmp[2];
+                        sb_w[17] = tmp[3];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    stage ^= 1u;
+                }
+            } else {
+                half4 h[4];
+                if (has_next) {
+                    if (loads_a) {
+                        gm_load_a(wrow, next_k, lc, h);
+                    } else {
+                        const uint base4 = next_k >> 2;
+                        #pragma unroll
+                        for (uint i = 0; i < 4; ++i) h[i] = FC_XHALF ? xrow_h[base4 + i] : half4(xrow[base4 + i]);
+                    }
+                }
+                if (live == 2) {
+                    gm_mma(acc, sa_cur, sb_cur, sr, sc);
+                } else if (live == 1) {
+                    gm_mma<1>(acc, sa_cur, sb_cur, sr, sc);
+                }
+                if (has_next) {
+                    threadgroup half4* dst_nxt = loads_a
+                        ? (threadgroup half4*)(sa_nxt + sa_off)
+                        : (threadgroup half4*)(sb_nxt + sb_off);
+                    gm_store4h(dst_nxt, h);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    stage ^= 1u;
+                }
+            }
         }
     }
 
@@ -299,9 +355,14 @@ kernel void k_gemm_bn32(constant GemmArgs& a [[buffer(0)]],
                         uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr uint BN32 = 32;
     constexpr uint TH32 = 128;
-    threadgroup float shared[GM_BM * BN32];
-    threadgroup half* sa = (threadgroup half*)shared;
-    threadgroup half* sb = sa + GM_BM * GM_BK;
+    constexpr uint STAGE_HALFS32 = (GM_BM + BN32) * GM_BK;
+    // 12 KB threadgroup buffer: aliases two 6 KB ping-pong stages during K-loop,
+    // and holds the 8 KB (64x32 float) output tile in the epilogue.
+    threadgroup float shared[STAGE_HALFS32];
+    threadgroup half* sa0 = (threadgroup half*)shared;
+    threadgroup half* sb0 = sa0 + GM_BM * GM_BK;
+    threadgroup half* sa1 = sa0 + STAGE_HALFS32;
+    threadgroup half* sb1 = sa1 + GM_BM * GM_BK;
 
     uint di = 0;
     while (di + 1 < a.n_desc && tgp.x >= a.d[di + 1].tile0) ++di;
@@ -342,8 +403,8 @@ kernel void k_gemm_bn32(constant GemmArgs& a [[buffer(0)]],
     device const float4* xrow = (device const float4*)(d.x + ulong(xr) * d.x_stride + lk);
     device const half4* xrow_h = (device const half4*)((device const half*)d.x + ulong(xr) * d.x_stride + lk);
 
-    threadgroup half4* sa_w = (threadgroup half4*)(sa + gm_blk(lr, 0));
-    threadgroup half4* sb_w = (threadgroup half4*)(sb + gm_blk(lt, lk));
+    const uint sa_off = gm_blk(lr, 0);
+    const uint sb_off = gm_blk(lt, lk);
 
     const uint sr = (sg & 1) * 32, sc = (sg >> 1) * 16;
     const uint live = t0 + sc >= n_tok ? 0 : (t0 + sc + 8 >= n_tok ? 1 : 2);
@@ -351,28 +412,62 @@ kernel void k_gemm_bn32(constant GemmArgs& a [[buffer(0)]],
     #pragma unroll
     for (uint i = 0; i < 8; ++i) acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    for (uint k0 = 0; k0 < d.cols; k0 += GM_BK) {
-        half4 tmp[8];
+    if (d.cols > 0u) {
         if (tid < 64) {
-            if (a_ok) load32_half(FC_WTYPE, wrow, k0 >> 5, tmp);
-        } else if (b_ok) {
-            const uint base4 = k0 >> 2;
-            #pragma unroll
-            for (uint i = 0; i < 4; ++i) tmp[i] = FC_XHALF ? xrow_h[base4 + i] : half4(xrow[base4 + i]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 64) {
-            gm_store8_h(sa_w, tmp, a_ok);
-        } else if (b_ok) {
-            sb_w[0] = tmp[0]; sb_w[1] = tmp[1]; sb_w[16] = tmp[2]; sb_w[17] = tmp[3];
+            half4 tmp[8];
+            if (a_ok) load32_half(FC_WTYPE, wrow, 0u, tmp);
+            gm_store8_h((threadgroup half4*)(sa0 + sa_off), tmp, a_ok);
         } else {
-            sb_w[0] = half4(0.0h); sb_w[1] = half4(0.0h); sb_w[16] = half4(0.0h); sb_w[17] = half4(0.0h);
+            threadgroup half4* sb_w = (threadgroup half4*)(sb0 + sb_off);
+            if (b_ok) {
+                sb_w[0] = FC_XHALF ? xrow_h[0] : half4(xrow[0]);
+                sb_w[1] = FC_XHALF ? xrow_h[1] : half4(xrow[1]);
+                sb_w[16] = FC_XHALF ? xrow_h[2] : half4(xrow[2]);
+                sb_w[17] = FC_XHALF ? xrow_h[3] : half4(xrow[3]);
+            } else {
+                sb_w[0] = half4(0.0h); sb_w[1] = half4(0.0h); sb_w[16] = half4(0.0h); sb_w[17] = half4(0.0h);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (live == 2) {
-            gm_mma(acc, sa, sb, sr, sc);
-        } else if (live == 1) {
-            gm_mma<1>(acc, sa, sb, sr, sc);
+
+        uint stage = 0u;
+        for (uint k0 = 0; k0 < d.cols; k0 += GM_BK) {
+            const uint next_k = k0 + GM_BK;
+            const bool has_next = next_k < d.cols;
+            threadgroup half* sa_cur = stage ? sa1 : sa0;
+            threadgroup half* sb_cur = stage ? sb1 : sb0;
+            threadgroup half* sa_nxt = stage ? sa0 : sa1;
+            threadgroup half* sb_nxt = stage ? sb0 : sb1;
+
+            half4 tmp[8];
+            if (has_next) {
+                if (tid < 64) {
+                    if (a_ok) load32_half(FC_WTYPE, wrow, next_k >> 5, tmp);
+                } else if (b_ok) {
+                    const uint base4 = next_k >> 2;
+                    #pragma unroll
+                    for (uint i = 0; i < 4; ++i) tmp[i] = FC_XHALF ? xrow_h[base4 + i] : half4(xrow[base4 + i]);
+                }
+            }
+            if (live == 2) {
+                gm_mma(acc, sa_cur, sb_cur, sr, sc);
+            } else if (live == 1) {
+                gm_mma<1>(acc, sa_cur, sb_cur, sr, sc);
+            }
+            if (has_next) {
+                if (tid < 64) {
+                    gm_store8_h((threadgroup half4*)(sa_nxt + sa_off), tmp, a_ok);
+                } else {
+                    threadgroup half4* sb_w = (threadgroup half4*)(sb_nxt + sb_off);
+                    if (b_ok) {
+                        sb_w[0] = tmp[0]; sb_w[1] = tmp[1]; sb_w[16] = tmp[2]; sb_w[17] = tmp[3];
+                    } else {
+                        sb_w[0] = half4(0.0h); sb_w[1] = half4(0.0h); sb_w[16] = half4(0.0h); sb_w[17] = half4(0.0h);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                stage ^= 1u;
+            }
         }
     }
 

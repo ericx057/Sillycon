@@ -126,13 +126,12 @@ inline float load_scale_e8m0(device const uchar* scales, uint idx) {
 }
 
 inline void get_scale_min_k4(uint j, device const uchar* q, thread uchar& sc, thread uchar& m) {
-    if (j < 4u) {
-        sc = q[j] & 63u;
-        m = q[j + 4u] & 63u;
-    } else {
-        sc = (q[j + 4u] & 0xFu) | ((q[j - 4u] >> 6) << 4);
-        m = (q[j + 4u] >> 4) | ((q[j] >> 6) << 4);
-    }
+    const uchar b0 = q[j & 3u];
+    const uchar b1 = q[(j & 3u) + 4u];
+    const uchar b2 = q[j + 4u];
+    const bool hi = (j >= 4u);
+    sc = hi ? uchar((b2 & 0xFu) | ((b0 >> 2) & 0x30u)) : uchar(b0 & 63u);
+    m  = hi ? uchar((b2 >> 4)   | ((b1 >> 2) & 0x30u)) : uchar(b1 & 63u);
 }
 
 inline float dequant_gguf_elem(device const uchar* W, uint row, uint gk, uint K, uint mode) {
@@ -714,23 +713,134 @@ std::string emit_tiled_gemm_msl(const KernelSpec& spec, std::string& kernel_name
            << "            } else { Bs[k_off+0][n_local]=0.0h; Bs[k_off+1][n_local]=0.0h; Bs[k_off+2][n_local]=0.0h; Bs[k_off+3][n_local]=0.0h; }\n"
            << "        }\n";
     } else if (spec.quant_mode == QuantMode::GGUF_Q4_K) {
-        ss << "        for (uint idx = tid; idx < BN * 4u; idx += 128u) {\n"
-           << "            uint n_local = idx / 4u; uint sub_q = idx % 4u;\n"
-           << "            uint gn = block_n + n_local; uint k_off = sub_q * 8u;\n"
+        ss << "        for (uint idx = tid; idx < BN * 2u; idx += 128u) {\n"
+           << "            uint n_local = idx >> 1; uint sub_half = idx & 1u;\n"
+           << "            uint gn = block_n + n_local; uint k_off = sub_half << 4;\n"
            << "            if (gn < p.N && k0 + 31u < p.K) {\n"
-           << "                uint nsb = p.K / 256u;\n"
-           << "                device const uchar* blk = W + (gn * nsb + (k0 / 256u)) * 144u;\n"
-           << "                uint loc = k0 & 255u; uint chunk = loc / 64u; bool is_hi = (loc & 63u) >= 32u;\n"
+           << "                uint nsb = p.K >> 8;\n"
+           << "                device const uchar* blk = W + (gn * nsb + (k0 >> 8)) * 144u;\n"
+           << "                uint loc = k0 & 255u; uint chunk = loc >> 6; bool is_hi = (loc & 63u) >= 32u;\n"
            << "                uchar sc, mv;\n"
            << "                get_scale_min_k4(chunk * 2u + (is_hi ? 1u : 0u), blk + 4u, sc, mv);\n"
            << "                half dd = half(float(read_unaligned_half(blk)) * float(sc));\n"
            << "                half mm = half(float(read_unaligned_half(blk + 2u)) * float(mv));\n"
-           << "                device const uchar* qptr = blk + 16u + chunk * 32u + k_off;\n"
-           << "                for (uint j = 0; j < 8u; ++j) {\n"
-           << "                    uint q = is_hi ? (qptr[j] >> 4) : (qptr[j] & 0xFu);\n"
-           << "                    Bs[k_off + j][n_local] = half(q) * dd - mm;\n"
+           << "                uint shift = is_hi ? 4u : 0u;\n"
+           << "                device const packed_uchar4* qptr = (device const packed_uchar4*)(blk + 16u + chunk * 32u + k_off);\n"
+           << "                #pragma unroll\n"
+           << "                for (uint j = 0; j < 4u; ++j) {\n"
+           << "                    uchar4 q = (uchar4(qptr[j]) >> shift) & 0xFu;\n"
+           << "                    half4 v = half4(q) * dd - mm;\n"
+           << "                    Bs[k_off + j * 4u + 0u][n_local] = v.x; Bs[k_off + j * 4u + 1u][n_local] = v.y;\n"
+           << "                    Bs[k_off + j * 4u + 2u][n_local] = v.z; Bs[k_off + j * 4u + 3u][n_local] = v.w;\n"
            << "                }\n"
-           << "            } else { for (uint j = 0; j < 8u; ++j) Bs[k_off + j][n_local] = 0.0h; }\n"
+           << "            } else { for (uint j = 0; j < 16u; ++j) Bs[k_off + j][n_local] = 0.0h; }\n"
+           << "        }\n";
+    } else if (spec.quant_mode == QuantMode::GGUF_Q8_0) {
+        ss << "        for (uint idx = tid; idx < BN * 2u; idx += 128u) {\n"
+           << "            uint n_local = idx >> 1; uint sub_half = idx & 1u;\n"
+           << "            uint gn = block_n + n_local; uint k_off = sub_half << 4;\n"
+           << "            if (gn < p.N && k0 + 31u < p.K) {\n"
+           << "                uint nblocks = p.K >> 5;\n"
+           << "                device const uchar* blk = W + (gn * nblocks + (k0 >> 5)) * 34u;\n"
+           << "                half d = read_unaligned_half(blk);\n"
+           << "                device const packed_char4* qptr = (device const packed_char4*)(blk + 2u + k_off);\n"
+           << "                #pragma unroll\n"
+           << "                for (uint j = 0; j < 4u; ++j) {\n"
+           << "                    half4 v = half4(char4(qptr[j])) * d;\n"
+           << "                    Bs[k_off + j * 4u + 0u][n_local] = v.x; Bs[k_off + j * 4u + 1u][n_local] = v.y;\n"
+           << "                    Bs[k_off + j * 4u + 2u][n_local] = v.z; Bs[k_off + j * 4u + 3u][n_local] = v.w;\n"
+           << "                }\n"
+           << "            } else { for (uint j = 0; j < 16u; ++j) Bs[k_off + j][n_local] = 0.0h; }\n"
+           << "        }\n";
+    } else if (spec.quant_mode == QuantMode::GGUF_Q4_0) {
+        ss << "        for (uint idx = tid; idx < BN * 2u; idx += 128u) {\n"
+           << "            uint n_local = idx >> 1; uint sub_half = idx & 1u;\n"
+           << "            uint gn = block_n + n_local; uint k_off = sub_half << 4;\n"
+           << "            if (gn < p.N && k0 + 31u < p.K) {\n"
+           << "                uint nblocks = p.K >> 5;\n"
+           << "                device const uchar* blk = W + (gn * nblocks + (k0 >> 5)) * 18u;\n"
+           << "                half d = read_unaligned_half(blk);\n"
+           << "                uint shift = sub_half << 2;\n"
+           << "                device const packed_uchar4* qptr = (device const packed_uchar4*)(blk + 2u);\n"
+           << "                #pragma unroll\n"
+           << "                for (uint j = 0; j < 4u; ++j) {\n"
+           << "                    uchar4 q = (uchar4(qptr[j]) >> shift) & 0xFu;\n"
+           << "                    half4 v = half4(int4(q) - 8) * d;\n"
+           << "                    Bs[k_off + j * 4u + 0u][n_local] = v.x; Bs[k_off + j * 4u + 1u][n_local] = v.y;\n"
+           << "                    Bs[k_off + j * 4u + 2u][n_local] = v.z; Bs[k_off + j * 4u + 3u][n_local] = v.w;\n"
+           << "                }\n"
+           << "            } else { for (uint j = 0; j < 16u; ++j) Bs[k_off + j][n_local] = 0.0h; }\n"
+           << "        }\n";
+    } else if (spec.quant_mode == QuantMode::GGUF_Q4_1) {
+        ss << "        for (uint idx = tid; idx < BN * 2u; idx += 128u) {\n"
+           << "            uint n_local = idx >> 1; uint sub_half = idx & 1u;\n"
+           << "            uint gn = block_n + n_local; uint k_off = sub_half << 4;\n"
+           << "            if (gn < p.N && k0 + 31u < p.K) {\n"
+           << "                uint nblocks = p.K >> 5;\n"
+           << "                device const uchar* blk = W + (gn * nblocks + (k0 >> 5)) * 20u;\n"
+           << "                half d = read_unaligned_half(blk);\n"
+           << "                half m = read_unaligned_half(blk + 2u);\n"
+           << "                uint shift = sub_half << 2;\n"
+           << "                device const packed_uchar4* qptr = (device const packed_uchar4*)(blk + 4u);\n"
+           << "                #pragma unroll\n"
+           << "                for (uint j = 0; j < 4u; ++j) {\n"
+           << "                    uchar4 q = (uchar4(qptr[j]) >> shift) & 0xFu;\n"
+           << "                    half4 v = half4(q) * d + m;\n"
+           << "                    Bs[k_off + j * 4u + 0u][n_local] = v.x; Bs[k_off + j * 4u + 1u][n_local] = v.y;\n"
+           << "                    Bs[k_off + j * 4u + 2u][n_local] = v.z; Bs[k_off + j * 4u + 3u][n_local] = v.w;\n"
+           << "                }\n"
+           << "            } else { for (uint j = 0; j < 16u; ++j) Bs[k_off + j][n_local] = 0.0h; }\n"
+           << "        }\n";
+    } else if (spec.quant_mode == QuantMode::GGUF_Q5_K) {
+        ss << "        for (uint idx = tid; idx < BN * 2u; idx += 128u) {\n"
+           << "            uint n_local = idx >> 1; uint sub_half = idx & 1u;\n"
+           << "            uint gn = block_n + n_local; uint k_off = sub_half << 4;\n"
+           << "            if (gn < p.N && k0 + 31u < p.K) {\n"
+           << "                uint nsb = p.K >> 8;\n"
+           << "                device const uchar* blk = W + (gn * nsb + (k0 >> 8)) * 176u;\n"
+           << "                uint loc = k0 & 255u; uint chunk = loc >> 6; bool is_hi = (loc & 63u) >= 32u;\n"
+           << "                uint sub_idx = chunk * 2u + (is_hi ? 1u : 0u);\n"
+           << "                uchar sc, mv;\n"
+           << "                get_scale_min_k4(sub_idx, blk + 4u, sc, mv);\n"
+           << "                half dd = half(float(read_unaligned_half(blk)) * float(sc));\n"
+           << "                half mm = half(float(read_unaligned_half(blk + 2u)) * float(mv));\n"
+           << "                uint shift = is_hi ? 4u : 0u;\n"
+           << "                device const packed_uchar4* ql = (device const packed_uchar4*)(blk + 48u + chunk * 32u + k_off);\n"
+           << "                device const packed_uchar4* qh = (device const packed_uchar4*)(blk + 16u + k_off);\n"
+           << "                #pragma unroll\n"
+           << "                for (uint j = 0; j < 4u; ++j) {\n"
+           << "                    uchar4 lo = (uchar4(ql[j]) >> shift) & 0xFu;\n"
+           << "                    uchar4 hi = ((uchar4(qh[j]) >> sub_idx) & 1u) << 4;\n"
+           << "                    half4 v = half4(lo | hi) * dd - mm;\n"
+           << "                    Bs[k_off + j * 4u + 0u][n_local] = v.x; Bs[k_off + j * 4u + 1u][n_local] = v.y;\n"
+           << "                    Bs[k_off + j * 4u + 2u][n_local] = v.z; Bs[k_off + j * 4u + 3u][n_local] = v.w;\n"
+           << "                }\n"
+           << "            } else { for (uint j = 0; j < 16u; ++j) Bs[k_off + j][n_local] = 0.0h; }\n"
+           << "        }\n";
+    } else if (spec.quant_mode == QuantMode::GGUF_Q6_K) {
+        ss << "        for (uint idx = tid; idx < BN * 2u; idx += 128u) {\n"
+           << "            uint n_local = idx >> 1; uint sub_half = idx & 1u;\n"
+           << "            uint gn = block_n + n_local; uint k_off = sub_half << 4;\n"
+           << "            if (gn < p.N && k0 + 31u < p.K) {\n"
+           << "                uint nsb = p.K >> 8;\n"
+           << "                device const uchar* blk = W + (gn * nsb + (k0 >> 8)) * 210u;\n"
+           << "                float d = float(read_unaligned_half(blk + 208u));\n"
+           << "                uint loc = k0 & 255u; uint half_idx = loc >> 7; uint rem = loc & 127u; uint quad = rem >> 5;\n"
+           << "                device const char* sc = (device const char*)(blk + 192u + half_idx * 8u);\n"
+           << "                half ds = half(d * float(sc[sub_half + quad * 2u]));\n"
+           << "                device const packed_uchar4* ql = (device const packed_uchar4*)(blk + half_idx * 64u + ((quad & 1u) ? 32u : 0u) + k_off);\n"
+           << "                device const packed_uchar4* qh = (device const packed_uchar4*)(blk + 128u + half_idx * 32u + k_off);\n"
+           << "                uint ql_shift = (quad >= 2u) ? 4u : 0u;\n"
+           << "                uint qh_shift = quad * 2u;\n"
+           << "                #pragma unroll\n"
+           << "                for (uint j = 0; j < 4u; ++j) {\n"
+           << "                    uchar4 lo = (uchar4(ql[j]) >> ql_shift) & 0xFu;\n"
+           << "                    uchar4 hi = ((uchar4(qh[j]) >> qh_shift) & 3u) << 4;\n"
+           << "                    half4 v = half4(int4(lo | hi) - 32) * ds;\n"
+           << "                    Bs[k_off + j * 4u + 0u][n_local] = v.x; Bs[k_off + j * 4u + 1u][n_local] = v.y;\n"
+           << "                    Bs[k_off + j * 4u + 2u][n_local] = v.z; Bs[k_off + j * 4u + 3u][n_local] = v.w;\n"
+           << "                }\n"
+           << "            } else { for (uint j = 0; j < 16u; ++j) Bs[k_off + j][n_local] = 0.0h; }\n"
            << "        }\n";
     } else {
         ss << "        for (uint idx = tid; idx < BN * BK; idx += 128u) {\n"

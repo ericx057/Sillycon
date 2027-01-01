@@ -277,47 +277,55 @@ kernel void mf_paged_flash_decode(
     device const half* q_ptr = Q + (seq_id * p.num_q_heads + qh) * HEAD_DIM;
     device const uint* seq_blocks = block_tables + seq_id * p.max_blocks_per_seq;
 
-    threadgroup float q_shared[HEAD_DIM];
-    for (uint d = tid; d < HEAD_DIM; d += 32u) q_shared[d] = float(q_ptr[d]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float q_reg[8];
+    float out_acc[8];
+    uint elems_per_lane = (HEAD_DIM + 31u) / 32u;
+    for (uint e = 0; e < elems_per_lane; ++e) {
+        uint d = tid + e * 32u;
+        q_reg[e] = (d < HEAD_DIM) ? (float(q_ptr[d]) * p.scale) : 0.0f;
+        out_acc[e] = 0.0f;
+    }
 
     float m_i = -INFINITY;
     float l_i = 0.0f;
-    float out_acc[8];
-    uint elems_per_lane = (HEAD_DIM + 31u) / 32u;
-    for (uint e = 0; e < elems_per_lane; ++e) out_acc[e] = 0.0f;
     uint page_elems = PAGE_SIZE * p.num_kv_heads * HEAD_DIM;
+    uint page_scales = PAGE_SIZE * p.num_kv_heads;
+    constexpr float kLog2e = 1.4426950408889634f;
 
     for (uint k_pos = start_k; k_pos < end_k; ++k_pos) {
         uint slot = seq_blocks[MF_PAGE_DIV(k_pos)];
         uint blk_off = MF_PAGE_MOD(k_pos);
+        uint sc_idx = slot * page_scales + blk_off * p.num_kv_heads + kvh;
         uint base_elem = slot * page_elems + (blk_off * p.num_kv_heads + kvh) * HEAD_DIM;
 
         float partial = 0.0f;
         if (KV_FP8) {
-            float ks = float(K_scales[slot * PAGE_SIZE * p.num_kv_heads + blk_off * p.num_kv_heads + kvh]);
-            for (uint d = tid; d < HEAD_DIM; d += 32u) {
-                partial += q_shared[d] * (fp8_e4m3_to_float(K_pool[base_elem + d]) * ks);
+            float ks = float(K_scales[sc_idx]);
+            for (uint e = 0; e < elems_per_lane; ++e) {
+                uint d = tid + e * 32u;
+                if (d < HEAD_DIM) partial += q_reg[e] * fp8_e4m3_to_float(K_pool[base_elem + d]);
             }
+            partial *= ks;
         } else {
             device const half* K_h = (device const half*)K_pool;
-            for (uint d = tid; d < HEAD_DIM; d += 32u) {
-                partial += q_shared[d] * float(K_h[base_elem + d]);
+            for (uint e = 0; e < elems_per_lane; ++e) {
+                uint d = tid + e * 32u;
+                if (d < HEAD_DIM) partial += q_reg[e] * float(K_h[base_elem + d]);
             }
         }
-        float score = simd_sum(partial) * p.scale;
+        float score = simd_sum(partial);
         float m_new = max(m_i, score);
-        float alpha = fast::exp(m_i - m_new);
-        float p_val = fast::exp(score - m_new);
+        float alpha = fast::exp2((m_i - m_new) * kLog2e);
+        float p_val = fast::exp2((score - m_new) * kLog2e);
         l_i = l_i * alpha + p_val;
         m_i = m_new;
 
         if (KV_FP8) {
-            float vs = float(V_scales[slot * PAGE_SIZE * p.num_kv_heads + blk_off * p.num_kv_heads + kvh]);
+            float pv = p_val * float(V_scales[sc_idx]);
             for (uint e = 0; e < elems_per_lane; ++e) {
                 uint d = tid + e * 32u;
                 if (d < HEAD_DIM) {
-                    out_acc[e] = out_acc[e] * alpha + p_val * (fp8_e4m3_to_float(V_pool[base_elem + d]) * vs);
+                    out_acc[e] = fma(pv, fp8_e4m3_to_float(V_pool[base_elem + d]), out_acc[e] * alpha);
                 }
             }
         } else {
@@ -325,7 +333,7 @@ kernel void mf_paged_flash_decode(
             for (uint e = 0; e < elems_per_lane; ++e) {
                 uint d = tid + e * 32u;
                 if (d < HEAD_DIM) {
-                    out_acc[e] = out_acc[e] * alpha + p_val * float(V_h[base_elem + d]);
+                    out_acc[e] = fma(p_val, float(V_h[base_elem + d]), out_acc[e] * alpha);
                 }
             }
         }
@@ -365,24 +373,38 @@ kernel void mf_flash_decode_reduce(
     uint seq_id = tgp.y;
     if (seq_id >= p.batch_size || qh >= p.num_q_heads) return;
 
+    constexpr float kLog2e = 1.4426950408889634f;
     uint base_idx = (seq_id * p.num_q_heads + qh) * p.num_splits;
-    float global_m = -INFINITY;
-    for (uint s = 0; s < p.num_splits; ++s) {
-        global_m = max(global_m, partial_m[base_idx + s]);
+    float local_m = -INFINITY;
+    for (uint s = tid; s < p.num_splits; s += 32u) {
+        local_m = max(local_m, partial_m[base_idx + s]);
     }
-    float total_l = 0.0f;
-    for (uint s = 0; s < p.num_splits; ++s) {
+    float global_m = simd_max(local_m);
+
+    threadgroup float w_sh[64];
+    float local_l = 0.0f;
+    for (uint s = tid; s < p.num_splits; s += 32u) {
         float l_s = partial_l[base_idx + s];
-        if (l_s > 0.0f) total_l += l_s * exp(partial_m[base_idx + s] - global_m);
+        float w = (l_s > 0.0f) ? fast::exp2((partial_m[base_idx + s] - global_m) * kLog2e) : 0.0f;
+        if (s < 64u) w_sh[s] = w;
+        local_l += l_s * w;
     }
+    float total_l = simd_sum(local_l);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
     float inv_l = total_l > 0.0f ? (1.0f / total_l) : 0.0f;
     device half* o_ptr = Out + (seq_id * p.num_q_heads + qh) * HEAD_DIM;
     for (uint d = tid; d < HEAD_DIM; d += 32u) {
         float acc = 0.0f;
         for (uint s = 0; s < p.num_splits; ++s) {
-            float l_s = partial_l[base_idx + s];
-            if (l_s > 0.0f) {
-                acc += partial_out[(base_idx + s) * HEAD_DIM + d] * exp(partial_m[base_idx + s] - global_m);
+            float w;
+            if (s < 64u) {
+                w = w_sh[s];
+            } else {
+                float l_s = partial_l[base_idx + s];
+                w = (l_s > 0.0f) ? fast::exp2((partial_m[base_idx + s] - global_m) * kLog2e) : 0.0f;
+            }
+            if (w > 0.0f) {
+                acc = fma(partial_out[(base_idx + s) * HEAD_DIM + d], w, acc);
             }
         }
         o_ptr[d] = half(acc * inv_l);
@@ -517,7 +539,7 @@ kernel void mf_fused_rope_kv(
 
     uint pos = token_pos[tok];
     uint half_dim = HEAD_DIM / 2u;
-    float log2_theta = log2(p.rope_theta);
+    float neg_2log2_over_hd = (-2.0f / float(HEAD_DIM)) * log2(p.rope_theta);
 
     if (head < p.num_q_heads) {
         device half* q_ptr = Q + (tok * p.num_q_heads + head) * HEAD_DIM;
@@ -529,7 +551,7 @@ kernel void mf_fused_rope_kv(
         }
         #pragma unroll
         for (uint i = tid; i < half_dim; i += 32u) {
-            float freq = exp2((-float(i << 1) / float(HEAD_DIM)) * log2_theta);
+            float freq = exp2(float(i) * neg_2log2_over_hd);
             float angle = float(pos) * freq;
             float c;
             float s = fast::sincos(angle, c);
@@ -557,7 +579,7 @@ kernel void mf_fused_rope_kv(
     }
     #pragma unroll
     for (uint i = tid; i < half_dim; i += 32u) {
-        float freq = exp2((-float(i << 1) / float(HEAD_DIM)) * log2_theta);
+        float freq = exp2(float(i) * neg_2log2_over_hd);
         float angle = float(pos) * freq;
         float c;
         float s = fast::sincos(angle, c);
@@ -621,7 +643,7 @@ kernel void mf_fused_swiglu(
     uint gid [[thread_position_in_grid]]) {
     if (gid >= p.total_elems) return;
     float g = float(gate[gid]);
-    float silu = g / (1.0f + exp(-g));
+    float silu = g / (1.0f + fast::exp2(-g * 1.4426950408889634f));
     out[gid] = half(silu * float(up[gid]));
 }
 )MSL";
@@ -649,10 +671,21 @@ kernel void mf_residual_tool_probe(
 
     float norm_sq = 0.0f;
     float dot_acc = 0.0f;
-    for (uint i = tid; i < p.hidden; i += 32u) {
-        float hv = float(h[i]);
-        norm_sq += hv * hv;
-        dot_acc += hv * w[i];
+    if ((p.hidden & 3u) == 0u) {
+        uint n4 = p.hidden >> 2;
+        device const half4* h4 = (device const half4*)h;
+        device const float4* w4 = (device const float4*)w;
+        for (uint i = tid; i < n4; i += 32u) {
+            float4 hv = float4(h4[i]);
+            norm_sq += dot(hv, hv);
+            dot_acc += dot(hv, w4[i]);
+        }
+    } else {
+        for (uint i = tid; i < p.hidden; i += 32u) {
+            float hv = float(h[i]);
+            norm_sq += hv * hv;
+            dot_acc += hv * w[i];
+        }
     }
     norm_sq = simd_sum(norm_sq);
     dot_acc = simd_sum(dot_acc);
@@ -728,11 +761,24 @@ kernel void mf_argmax_logits(
     device const half* row_ptr = logits + row * p.vocab;
     float best_v = -INFINITY;
     uint best_i = 0u;
-    for (uint i = tid; i < p.vocab; i += 256u) {
-        float v = float(row_ptr[i]);
-        if (v > best_v) {
-            best_v = v;
-            best_i = i;
+    if ((p.vocab & 3u) == 0u) {
+        uint n4 = p.vocab >> 2;
+        device const half4* row4 = (device const half4*)row_ptr;
+        for (uint i = tid; i < n4; i += 256u) {
+            float4 v = float4(row4[i]);
+            uint base = i << 2;
+            if (v.x > best_v) { best_v = v.x; best_i = base; }
+            if (v.y > best_v) { best_v = v.y; best_i = base + 1u; }
+            if (v.z > best_v) { best_v = v.z; best_i = base + 2u; }
+            if (v.w > best_v) { best_v = v.w; best_i = base + 3u; }
+        }
+    } else {
+        for (uint i = tid; i < p.vocab; i += 256u) {
+            float v = float(row_ptr[i]);
+            if (v > best_v) {
+                best_v = v;
+                best_i = i;
+            }
         }
     }
     for (uint offset = 16u; offset > 0u; offset >>= 1u) {
@@ -783,7 +829,7 @@ std::string emit_fused_chain_msl(const KernelSpec& spec, std::string& kernel_nam
         switch (op) {
             case FusionOpKind::AddResidual: ss << "    v = v + b;\n"; break;
             case FusionOpKind::Scale: ss << "    v = v * p.scalar;\n"; break;
-            case FusionOpKind::SiLU: ss << "    v = v / (1.0f + exp(-v));\n"; break;
+            case FusionOpKind::SiLU: ss << "    v = v / (1.0f + fast::exp2(-v * 1.4426950408889634f));\n"; break;
             case FusionOpKind::Mul: ss << "    v = v * b;\n"; break;
             case FusionOpKind::RmsNorm: break;
         }
