@@ -37,6 +37,7 @@ FirstSlotAllocator::FirstSlotAllocator(std::shared_ptr<MetalDevice> device,
     : device_(std::move(device)),
       slot_bytes_(align_up(std::max<size_t>(slot_bytes, 256), 256)),
       slots_per_slab_(std::max<uint32_t>(slots_per_slab, 64)),
+      last_word_valid_mask_((slots_per_slab_ % 64u) == 0u ? ~0ULL : ((1ULL << (slots_per_slab_ % 64u)) - 1ULL)),
       slab_bytes_(slot_bytes_ * slots_per_slab_),
       max_budget_bytes_(max_budget_bytes) {
     if (max_budget_bytes_ == 0 && device_) {
@@ -46,6 +47,34 @@ FirstSlotAllocator::FirstSlotAllocator(std::shared_ptr<MetalDevice> device,
     if (max_budget_bytes_ < slab_bytes_) {
         max_budget_bytes_ = slab_bytes_;
     }
+}
+
+void FirstSlotAllocator::set_slab_nonfull_bit(uint32_t slab_idx, bool has_free) {
+    const uint32_t sw = slab_idx >> 6;
+    if (sw >= nonfull_slabs_.size()) nonfull_slabs_.resize(sw + 1, 0ULL);
+    const uint64_t bit = 1ULL << (slab_idx & 63u);
+    if (has_free) nonfull_slabs_[sw] |= bit;
+    else nonfull_slabs_[sw] &= ~bit;
+}
+
+void FirstSlotAllocator::update_word_summaries(Slab& slab, uint32_t w) const noexcept {
+    const uint64_t word = slab.bitmap[w];
+    const uint64_t valid_mask = (w + 1u == slab.bitmap.size()) ? last_word_valid_mask_ : ~0ULL;
+    const uint32_t l1_idx = w >> 6;
+    const uint64_t l1_bit = 1ULL << (w & 63u);
+    if (~word != 0ULL) slab.nonfull_l1[l1_idx] |= l1_bit;
+    else slab.nonfull_l1[l1_idx] &= ~l1_bit;
+    if ((word & valid_mask) != 0ULL) slab.nonempty_l1[l1_idx] |= l1_bit;
+    else slab.nonempty_l1[l1_idx] &= ~l1_bit;
+}
+
+uint32_t FirstSlotAllocator::find_first_nonfull_slab_locked() const noexcept {
+    for (uint32_t sw = 0; sw < nonfull_slabs_.size(); ++sw) {
+        if (nonfull_slabs_[sw] != 0ULL) {
+            return (sw << 6) | static_cast<uint32_t>(std::countr_zero(nonfull_slabs_[sw]));
+        }
+    }
+    return UINT32_MAX;
 }
 
 Result<void> FirstSlotAllocator::grow_slab_locked(uint64_t epoch) {
@@ -58,14 +87,22 @@ Result<void> FirstSlotAllocator::grow_slab_locked(uint64_t epoch) {
 
     Slab slab;
     slab.buffer = std::move(buf.value());
-    uint32_t words = (slots_per_slab_ + 63u) / 64u;
+    const uint32_t words = (slots_per_slab_ + 63u) / 64u;
     slab.bitmap.assign(words, 0ULL);
-    uint32_t tail_bits = slots_per_slab_ % 64u;
-    if (tail_bits != 0) {
-        slab.bitmap.back() = ~((1ULL << tail_bits) - 1ULL);
+    if (last_word_valid_mask_ != ~0ULL) {
+        slab.bitmap.back() = ~last_word_valid_mask_;
     }
+    const uint32_t l1_words = (words + 63u) / 64u;
+    slab.nonfull_l1.assign(l1_words, ~0ULL);
+    const uint32_t l1_tail = words % 64u;
+    if (l1_tail != 0u) {
+        slab.nonfull_l1.back() = (1ULL << l1_tail) - 1ULL;
+    }
+    slab.nonempty_l1.assign(l1_words, 0ULL);
     slab.last_active_epoch = epoch;
+    const uint32_t new_idx = static_cast<uint32_t>(slabs_.size());
     slabs_.push_back(std::move(slab));
+    set_slab_nonfull_bit(new_idx, true);
     return ok();
 }
 
@@ -78,6 +115,7 @@ Result<void> FirstSlotAllocator::ensure_slab_resident_locked(Slab& slab, uint64_
         slab.buffer = std::move(fresh.value());
     }
     slab.purged = false;
+    if (purged_slabs_ > 0) --purged_slabs_;
     slab.last_active_epoch = epoch;
     return ok();
 }
@@ -97,42 +135,37 @@ SlotHandle FirstSlotAllocator::make_handle_locked(uint32_t slab_idx, uint32_t lo
 
 Result<SlotHandle> FirstSlotAllocator::allocate_first_slot(uint64_t epoch) {
     std::lock_guard<std::mutex> lock(mu_);
-    for (uint32_t s = first_nonfull_slab_; s < slabs_.size(); ++s) {
-        Slab& slab = slabs_[s];
-        if (slab.active_count >= slots_per_slab_) {
-            if (s == first_nonfull_slab_) ++first_nonfull_slab_;
-            continue;
-        }
-        for (uint32_t w = 0; w < slab.bitmap.size(); ++w) {
-            uint64_t inv = ~slab.bitmap[w];
-            if (inv == 0ULL) continue;
-            auto res = ensure_slab_resident_locked(slab, epoch);
-            if (!res) [[unlikely]] return res.error();
-            uint32_t bit = static_cast<uint32_t>(std::countr_zero(inv));
-            uint32_t local_slot = (w << 6) | bit;
-            slab.bitmap[w] |= (1ULL << bit);
-            ++slab.active_count;
-            if (slab.active_count >= slots_per_slab_ && s == first_nonfull_slab_) {
-                ++first_nonfull_slab_;
-            }
-            slab.last_active_epoch = epoch;
-            ++active_slots_;
-            peak_slots_ = std::max(peak_slots_, active_slots_);
-            return make_handle_locked(s, local_slot);
+    uint32_t s = find_first_nonfull_slab_locked();
+    if (s == UINT32_MAX) {
+        auto grown = grow_slab_locked(epoch);
+        if (!grown) [[unlikely]] return grown.error();
+        s = static_cast<uint32_t>(slabs_.size() - 1);
+    }
+    Slab& slab = slabs_[s];
+    auto res = ensure_slab_resident_locked(slab, epoch);
+    if (!res) [[unlikely]] return res.error();
+
+    // O(1) hierarchical lookup: L1 summary bitmask -> bitmap word -> free slot bit.
+    uint32_t w = 0;
+    for (uint32_t l1 = 0; l1 < slab.nonfull_l1.size(); ++l1) {
+        if (slab.nonfull_l1[l1] != 0ULL) {
+            w = (l1 << 6) | static_cast<uint32_t>(std::countr_zero(slab.nonfull_l1[l1]));
+            break;
         }
     }
-
-    auto grown = grow_slab_locked(epoch);
-    if (!grown) [[unlikely]] return grown.error();
-    uint32_t s = static_cast<uint32_t>(slabs_.size() - 1);
-    first_nonfull_slab_ = std::min(first_nonfull_slab_, s);
-    Slab& slab = slabs_[s];
-    slab.bitmap[0] |= 1ULL;
-    slab.active_count = 1;
+    const uint64_t inv = ~slab.bitmap[w];
+    const uint32_t bit = static_cast<uint32_t>(std::countr_zero(inv));
+    const uint32_t local_slot = (w << 6) | bit;
+    slab.bitmap[w] |= (1ULL << bit);
+    update_word_summaries(slab, w);
+    ++slab.active_count;
+    if (slab.active_count >= slots_per_slab_) {
+        set_slab_nonfull_bit(s, false);
+    }
     slab.last_active_epoch = epoch;
     ++active_slots_;
     peak_slots_ = std::max(peak_slots_, active_slots_);
-    return make_handle_locked(s, 0);
+    return make_handle_locked(s, local_slot);
 }
 
 Result<std::vector<SlotHandle>> FirstSlotAllocator::allocate_contiguous(uint32_t count, uint64_t epoch) {
@@ -140,65 +173,114 @@ Result<std::vector<SlotHandle>> FirstSlotAllocator::allocate_contiguous(uint32_t
         return err("Invalid contiguous slot count requested");
     }
     std::lock_guard<std::mutex> lock(mu_);
-    auto try_slab = [&](uint32_t s) -> Result<std::vector<SlotHandle>> {
-        Slab& slab = slabs_[s];
-        if (slots_per_slab_ - slab.active_count < count) {
-            return err("not_enough");
-        }
+    auto find_run_in_slab = [&](uint32_t s, uint32_t& out_start) -> bool {
+        const Slab& slab = slabs_[s];
+        if (slots_per_slab_ - slab.active_count < count) return false;
         uint32_t run = 0;
         uint32_t run_start = 0;
-        for (uint32_t idx = 0; idx < slots_per_slab_; ++idx) {
-            bool used = (slab.bitmap[idx / 64u] & (1ULL << (idx % 64u))) != 0;
-            if (!used) {
-                if (run == 0) run_start = idx;
-                ++run;
-                if (run == count) {
-                    auto res = ensure_slab_resident_locked(slab, epoch);
-                    if (!res) return res.error();
-                    std::vector<SlotHandle> out;
-                    out.reserve(count);
-                    for (uint32_t j = 0; j < count; ++j) {
-                        uint32_t loc = run_start + j;
-                        slab.bitmap[loc / 64u] |= (1ULL << (loc % 64u));
-                        out.push_back(make_handle_locked(s, loc));
-                    }
-                    slab.active_count += count;
-                    slab.last_active_epoch = epoch;
-                    active_slots_ += count;
-                    peak_slots_ = std::max(peak_slots_, active_slots_);
-                    return out;
-                }
-            } else {
+        const uint32_t words = static_cast<uint32_t>(slab.bitmap.size());
+        for (uint32_t w = 0; w < words; ++w) {
+            const uint64_t word = slab.bitmap[w];
+            if (word == ~0ULL) {
                 run = 0;
+                continue;
+            }
+            const uint32_t base = w << 6;
+            const uint32_t end = std::min<uint32_t>(base + 64u, slots_per_slab_);
+            if (word == 0ULL && end - base == 64u) {
+                if (run == 0) run_start = base;
+                run += 64u;
+                if (run >= count) {
+                    out_start = run_start;
+                    return true;
+                }
+                continue;
+            }
+            for (uint32_t idx = base; idx < end; ++idx) {
+                if ((word & (1ULL << (idx & 63u))) == 0ULL) {
+                    if (run == 0) run_start = idx;
+                    if (++run == count) {
+                        out_start = run_start;
+                        return true;
+                    }
+                } else {
+                    run = 0;
+                }
             }
         }
-        return err("not_found");
+        return false;
     };
 
-    for (uint32_t s = 0; s < slabs_.size(); ++s) {
-        auto hit = try_slab(s);
-        if (hit) return hit;
+    auto commit_run = [&](uint32_t s, uint32_t run_start) -> Result<std::vector<SlotHandle>> {
+        Slab& slab = slabs_[s];
+        auto res = ensure_slab_resident_locked(slab, epoch);
+        if (!res) return res.error();
+        std::vector<SlotHandle> out;
+        out.reserve(count);
+        for (uint32_t j = 0; j < count; ++j) {
+            const uint32_t loc = run_start + j;
+            slab.bitmap[loc >> 6] |= (1ULL << (loc & 63u));
+            out.push_back(make_handle_locked(s, loc));
+        }
+        const uint32_t w_first = run_start >> 6;
+        const uint32_t w_last = (run_start + count - 1u) >> 6;
+        for (uint32_t w = w_first; w <= w_last; ++w) update_word_summaries(slab, w);
+        slab.active_count += count;
+        if (slab.active_count >= slots_per_slab_) {
+            set_slab_nonfull_bit(s, false);
+        }
+        slab.last_active_epoch = epoch;
+        active_slots_ += count;
+        peak_slots_ = std::max(peak_slots_, active_slots_);
+        return out;
+    };
+
+    const uint32_t start_s = find_first_nonfull_slab_locked();
+    if (start_s != UINT32_MAX) {
+        for (uint32_t s = start_s; s < slabs_.size(); ++s) {
+            uint32_t run_start = 0;
+            if (find_run_in_slab(s, run_start)) {
+                return commit_run(s, run_start);
+            }
+        }
     }
     auto grown = grow_slab_locked(epoch);
     if (!grown) return grown.error();
-    return try_slab(static_cast<uint32_t>(slabs_.size() - 1));
+    return commit_run(static_cast<uint32_t>(slabs_.size() - 1), 0u);
+}
+
+bool FirstSlotAllocator::free_slot_locked(uint32_t slot_id, uint64_t epoch) {
+    const uint32_t slab_idx = slot_id / slots_per_slab_;
+    const uint32_t local_slot = slot_id % slots_per_slab_;
+    if (slab_idx >= slabs_.size()) [[unlikely]] return false;
+    Slab& slab = slabs_[slab_idx];
+    const uint32_t w = local_slot >> 6;
+    const uint64_t mask = 1ULL << (local_slot & 63u);
+    uint64_t& word = slab.bitmap[w];
+    if ((word & mask) == 0ULL) [[unlikely]] return false;
+    const bool was_full = (slab.active_count >= slots_per_slab_);
+    word &= ~mask;
+    update_word_summaries(slab, w);
+    --slab.active_count;
+    if (was_full) set_slab_nonfull_bit(slab_idx, true);
+    slab.last_active_epoch = epoch;
+    --active_slots_;
+    return true;
 }
 
 bool FirstSlotAllocator::free_slot(uint32_t slot_id, uint64_t epoch) {
     std::lock_guard<std::mutex> lock(mu_);
-    uint32_t slab_idx = slot_id / slots_per_slab_;
-    uint32_t local_slot = slot_id % slots_per_slab_;
-    if (slab_idx >= slabs_.size()) [[unlikely]] return false;
-    Slab& slab = slabs_[slab_idx];
-    uint64_t mask = 1ULL << (local_slot & 63u);
-    uint64_t& word = slab.bitmap[local_slot >> 6];
-    if ((word & mask) == 0) [[unlikely]] return false;
-    word &= ~mask;
-    --slab.active_count;
-    if (slab_idx < first_nonfull_slab_) first_nonfull_slab_ = slab_idx;
-    slab.last_active_epoch = epoch;
-    --active_slots_;
-    return true;
+    return free_slot_locked(slot_id, epoch);
+}
+
+size_t FirstSlotAllocator::free_slots_batch(const uint32_t* slot_ids, size_t count, uint64_t epoch) {
+    if (count == 0) return 0;
+    std::lock_guard<std::mutex> lock(mu_);
+    size_t freed = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (free_slot_locked(slot_ids[i], epoch)) ++freed;
+    }
+    return freed;
 }
 
 size_t FirstSlotAllocator::purge_idle_tail_slabs(uint64_t current_epoch, uint64_t grace_epochs) {
@@ -212,6 +294,7 @@ size_t FirstSlotAllocator::purge_idle_tail_slabs(uint64_t current_epoch, uint64_
             (current_epoch - slab.last_active_epoch) >= grace_epochs) {
             device_->set_purgeable(slab.buffer, PurgeableState::Empty);
             slab.purged = true;
+            ++purged_slabs_;
             purged_bytes += slab_bytes_;
         }
     }
@@ -234,28 +317,24 @@ AllocatorStats FirstSlotAllocator::stats() const {
     st.active_slots = active_slots_;
     st.peak_slots = peak_slots_;
     st.slab_count = slabs_.size();
+    st.purged_slabs = purged_slabs_;
+    st.resident_bytes = (slabs_.size() - purged_slabs_) * slab_bytes_;
     st.budget_bytes = max_budget_bytes_;
-    for (uint32_t s = 0; s < slabs_.size(); ++s) {
-        const Slab& slab = slabs_[s];
-        if (slab.purged) {
-            ++st.purged_slabs;
-        } else {
-            st.resident_bytes += slab_bytes_;
+    // Reverse scan breaks at the highest active slab and finds its highest set bit via L1 summary in O(1).
+    for (int s = static_cast<int>(slabs_.size()) - 1; s >= 0; --s) {
+        const Slab& slab = slabs_[static_cast<size_t>(s)];
+        if (slab.active_count == 0) continue;
+        for (int l1 = static_cast<int>(slab.nonempty_l1.size()) - 1; l1 >= 0; --l1) {
+            const uint64_t l1w = slab.nonempty_l1[static_cast<size_t>(l1)];
+            if (l1w == 0ULL) continue;
+            const uint32_t w = (static_cast<uint32_t>(l1) << 6) | (63u - static_cast<uint32_t>(std::countl_zero(l1w)));
+            uint64_t word = slab.bitmap[w];
+            if (w + 1u == slab.bitmap.size()) word &= last_word_valid_mask_;
+            const uint32_t highest = 63u - static_cast<uint32_t>(std::countl_zero(word));
+            st.high_water_slot = static_cast<uint32_t>(s) * slots_per_slab_ + (w << 6) + highest + 1u;
+            break;
         }
-        if (slab.active_count > 0) {
-            for (int w = static_cast<int>(slab.bitmap.size()) - 1; w >= 0; --w) {
-                uint64_t word = slab.bitmap[static_cast<size_t>(w)];
-                if (w == static_cast<int>(slab.bitmap.size()) - 1) {
-                    uint32_t tail_bits = slots_per_slab_ % 64u;
-                    if (tail_bits != 0) word &= ((1ULL << tail_bits) - 1ULL);
-                }
-                if (word != 0ULL) {
-                    uint32_t highest = 63u - static_cast<uint32_t>(std::countl_zero(word));
-                    st.high_water_slot = s * slots_per_slab_ + static_cast<uint32_t>(w) * 64u + highest + 1;
-                    break;
-                }
-            }
-        }
+        break;
     }
     return st;
 }

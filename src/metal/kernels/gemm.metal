@@ -147,6 +147,16 @@ inline void gm_mma(thread simdgroup_float8x8* acc, threadgroup const half* sa, t
     }
 }
 
+inline uint find_gemm_desc(constant GemmArgs& a, uint tg) {
+    uint lo = 0, hi = a.n_desc;
+    while (lo + 1 < hi) {
+        const uint mid = (lo + hi) >> 1;
+        if (tg >= a.d[mid].tile0) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
 kernel void k_gemm(constant GemmArgs& a [[buffer(0)]],
                    uint2 tgp [[threadgroup_position_in_grid]],
                    uint tid [[thread_index_in_threadgroup]],
@@ -160,8 +170,7 @@ kernel void k_gemm(constant GemmArgs& a [[buffer(0)]],
     threadgroup half* sa1 = sa0 + STAGE_HALFS;
     threadgroup half* sb1 = sa1 + GM_BM * GM_BK;
 
-    uint di = 0;
-    while (di + 1 < a.n_desc && tgp.x >= a.d[di + 1].tile0) ++di;
+    const uint di = find_gemm_desc(a, tgp.x);
     constant GemmDesc& d = a.d[di];
 
     uint r0, mat, t0, base, n_tok;
@@ -364,8 +373,7 @@ kernel void k_gemm_bn32(constant GemmArgs& a [[buffer(0)]],
     threadgroup half* sa1 = sa0 + STAGE_HALFS32;
     threadgroup half* sb1 = sa1 + GM_BM * GM_BK;
 
-    uint di = 0;
-    while (di + 1 < a.n_desc && tgp.x >= a.d[di + 1].tile0) ++di;
+    const uint di = find_gemm_desc(a, tgp.x);
     constant GemmDesc& d = a.d[di];
 
     uint r0, mat, t0, base, n_tok;

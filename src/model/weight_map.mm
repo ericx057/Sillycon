@@ -110,13 +110,38 @@ Result<TensorRef> bind_tensor(const GgufFile& file, const std::vector<id<MTLBuff
         return err(name + ": split tensor not mapped to GPU");
     }
     const uint32_t type = uint32_t(g.type);
-    if (std::find(allowed.begin(), allowed.end(), type) == allowed.end()) {
+    uint64_t allowed_mask = 0;
+    bool type_ok = false;
+    for (uint32_t a : allowed) {
+        if (a < 64u) allowed_mask |= (1ULL << a);
+        else if (a == type) type_ok = true;
+    }
+    if (type < 64u) type_ok = ((allowed_mask >> type) & 1ULL) != 0ULL;
+    if (!type_ok) {
         return err(name + ": unsupported tensor type " + std::to_string(type));
     }
+    // buffers from map_gguf_weights are sorted by file_offset: O(log B) binary search with safe linear fallback.
+    const uint8_t* fbase = file.data();
+    const uint64_t g_off = g.file_offset;
+    const uint64_t g_end = g_off + g.size_bytes;
+    if (!buffers.empty()) {
+        size_t lo = 0, hi = buffers.size();
+        while (lo + 1 < hi) {
+            const size_t mid = lo + ((hi - lo) >> 1);
+            const uint64_t mstart = uint64_t(static_cast<const uint8_t*>(buffers[mid].contents) - fbase);
+            if (g_off >= mstart) lo = mid;
+            else hi = mid;
+        }
+        id<MTLBuffer> b = buffers[lo];
+        const uint64_t start = uint64_t(static_cast<const uint8_t*>(b.contents) - fbase);
+        if (g_off >= start && g_end <= start + b.length) {
+            return TensorRef{b.gpuAddress + (g_off - start), type, g.dims, g.size_bytes};
+        }
+    }
     for (id<MTLBuffer> b : buffers) {
-        const uint64_t start = uint64_t(static_cast<const uint8_t*>(b.contents) - file.data());
-        if (g.file_offset >= start && g.file_offset + g.size_bytes <= start + b.length) {
-            return TensorRef{b.gpuAddress + (g.file_offset - start), type, g.dims, g.size_bytes};
+        const uint64_t start = uint64_t(static_cast<const uint8_t*>(b.contents) - fbase);
+        if (g_off >= start && g_end <= start + b.length) {
+            return TensorRef{b.gpuAddress + (g_off - start), type, g.dims, g.size_bytes};
         }
     }
     return err(name + ": not covered by any weight buffer");

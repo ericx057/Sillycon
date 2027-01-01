@@ -276,7 +276,7 @@ inline void load32_iq2_xs_half(device const uchar* row, uint blk_idx, thread hal
     for (uint l = 0; l < 4; ++l) {
         const uint q16 = qs[l];
         const ulong g = kIq2xsGrid[q16 & 511u];
-        const uint signs = kIq2xsSigns[q16 >> 9];
+        const uint signs = iq_signs(q16 >> 9);
         const float dl = l < 2 ? db0 : db1;
         o[2 * l + 0] = half4(iq_unpack4(uint(g), signs & 0xFu) * dl);
         o[2 * l + 1] = half4(iq_unpack4(uint(g >> 32), signs >> 4) * dl);
@@ -313,7 +313,7 @@ inline void load32_iq3_xxs_half(device const uchar* row, uint blk_idx, thread ha
     device const uchar* qs = blk + 2 + 8 * ib32;
     #pragma unroll
     for (uint l = 0; l < 4; ++l) {
-        const uint signs = kIq2xsSigns[(aux32 >> (7 * l)) & 127u];
+        const uint signs = iq_signs((aux32 >> (7 * l)) & 127u);
         o[2 * l + 0] = half4(iq_unpack4(kIq3xxsGrid[qs[2 * l + 0]], signs & 0xFu) * db);
         o[2 * l + 1] = half4(iq_unpack4(kIq3xxsGrid[qs[2 * l + 1]], signs >> 4) * db);
     }
@@ -501,11 +501,6 @@ inline float dot_unit_nvfp4_h(device const uchar* row, uint u, thread const half
     return a0 * ue4m3_bits_to_float(sc & 0xFFu) + a1 * ue4m3_bits_to_float(sc >> 8);
 }
 
-constant float kE2M1F[16] = {
-    0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-   -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-};
-
 inline float dot_unit_mxfp4(device const uchar* row, uint u, thread const float4* x) {
     device const uchar* blk = row + u * 17;
     const uint e = blk[0];
@@ -614,7 +609,7 @@ inline float dot_unit_iq2_xs(device const uchar* row, uint u, thread const float
     for (uint l = 0; l < 2; ++l) {
         const uint q16 = qs[l];
         const ulong g = kIq2xsGrid[q16 & 511u];
-        const uint signs = kIq2xsSigns[q16 >> 9];
+        const uint signs = iq_signs(q16 >> 9);
         a0 += dot(iq_unpack4(uint(g), signs & 0xFu), x[2 * l + 0]) +
               dot(iq_unpack4(uint(g >> 32), signs >> 4), x[2 * l + 1]);
     }
@@ -622,7 +617,7 @@ inline float dot_unit_iq2_xs(device const uchar* row, uint u, thread const float
     for (uint l = 2; l < 4; ++l) {
         const uint q16 = qs[l];
         const ulong g = kIq2xsGrid[q16 & 511u];
-        const uint signs = kIq2xsSigns[q16 >> 9];
+        const uint signs = iq_signs(q16 >> 9);
         a1 += dot(iq_unpack4(uint(g), signs & 0xFu), x[2 * l + 0]) +
               dot(iq_unpack4(uint(g >> 32), signs >> 4), x[2 * l + 1]);
     }
@@ -664,7 +659,7 @@ inline float dot_unit_iq3_xxs(device const uchar* row, uint u, thread const floa
     float acc = 0.0f;
     #pragma unroll
     for (uint l = 0; l < 4; ++l) {
-        const uint signs = kIq2xsSigns[(aux32 >> (7 * l)) & 127u];
+        const uint signs = iq_signs((aux32 >> (7 * l)) & 127u);
         acc += dot(iq_unpack4(kIq3xxsGrid[qs[2 * l + 0]], signs & 0xFu), x[2 * l + 0]) +
                dot(iq_unpack4(kIq3xxsGrid[qs[2 * l + 1]], signs >> 4), x[2 * l + 1]);
     }
@@ -834,7 +829,7 @@ inline float dot_unit_iq2_xs_h(device const uchar* row, uint u, thread const hal
     for (uint l = 0; l < 2; ++l) {
         const uint q16 = qs[l];
         const ulong g = kIq2xsGrid[q16 & 511u];
-        const uint signs = kIq2xsSigns[q16 >> 9];
+        const uint signs = iq_signs(q16 >> 9);
         a0 += float(dot(iq_unpack4_h(uint(g), signs & 0xFu), x[2 * l + 0])) +
               float(dot(iq_unpack4_h(uint(g >> 32), signs >> 4), x[2 * l + 1]));
     }
@@ -842,7 +837,7 @@ inline float dot_unit_iq2_xs_h(device const uchar* row, uint u, thread const hal
     for (uint l = 2; l < 4; ++l) {
         const uint q16 = qs[l];
         const ulong g = kIq2xsGrid[q16 & 511u];
-        const uint signs = kIq2xsSigns[q16 >> 9];
+        const uint signs = iq_signs(q16 >> 9);
         a1 += float(dot(iq_unpack4_h(uint(g), signs & 0xFu), x[2 * l + 0])) +
               float(dot(iq_unpack4_h(uint(g >> 32), signs >> 4), x[2 * l + 1]));
     }
@@ -884,7 +879,7 @@ inline float dot_unit_iq3_xxs_h(device const uchar* row, uint u, thread const ha
     float acc = 0.0f;
     #pragma unroll
     for (uint l = 0; l < 4; ++l) {
-        const uint signs = kIq2xsSigns[(aux32 >> (7 * l)) & 127u];
+        const uint signs = iq_signs((aux32 >> (7 * l)) & 127u);
         acc += float(dot(iq_unpack4_h(kIq3xxsGrid[qs[2 * l + 0]], signs & 0xFu), x[2 * l + 0])) +
                float(dot(iq_unpack4_h(kIq3xxsGrid[qs[2 * l + 1]], signs >> 4), x[2 * l + 1]));
     }
@@ -1101,7 +1096,7 @@ inline void dot_unit_half2(uint type, device const uchar* row, uint u,
             for (uint l = 0; l < 2; ++l) {
                 const uint q16 = qs[l];
                 const ulong g = kIq2xsGrid[q16 & 511u];
-                const uint signs = kIq2xsSigns[q16 >> 9];
+                const uint signs = iq_signs(q16 >> 9);
                 const half4 w0 = iq_unpack4_h(uint(g), signs & 0xFu);
                 const half4 w1 = iq_unpack4_h(uint(g >> 32), signs >> 4);
                 a0 += float(dot(w0, x0[2 * l + 0])) + float(dot(w1, x0[2 * l + 1]));
@@ -1111,7 +1106,7 @@ inline void dot_unit_half2(uint type, device const uchar* row, uint u,
             for (uint l = 2; l < 4; ++l) {
                 const uint q16 = qs[l];
                 const ulong g = kIq2xsGrid[q16 & 511u];
-                const uint signs = kIq2xsSigns[q16 >> 9];
+                const uint signs = iq_signs(q16 >> 9);
                 const half4 w0 = iq_unpack4_h(uint(g), signs & 0xFu);
                 const half4 w1 = iq_unpack4_h(uint(g >> 32), signs >> 4);
                 a1 += float(dot(w0, x0[2 * l + 0])) + float(dot(w1, x0[2 * l + 1]));
@@ -1163,7 +1158,7 @@ inline void dot_unit_half2(uint type, device const uchar* row, uint u,
             float a0 = 0.0f, b0 = 0.0f;
             #pragma unroll
             for (uint l = 0; l < 4; ++l) {
-                const uint signs = kIq2xsSigns[(aux32 >> (7 * l)) & 127u];
+                const uint signs = iq_signs((aux32 >> (7 * l)) & 127u);
                 const half4 w0 = iq_unpack4_h(kIq3xxsGrid[qs[2 * l + 0]], signs & 0xFu);
                 const half4 w1 = iq_unpack4_h(kIq3xxsGrid[qs[2 * l + 1]], signs >> 4);
                 a0 += float(dot(w0, x0[2 * l + 0])) + float(dot(w1, x0[2 * l + 1]));
@@ -1371,7 +1366,7 @@ inline void dot_unit_half3(uint type, device const uchar* row, uint u,
             for (uint l = 0; l < 2; ++l) {
                 const uint q16 = qs[l];
                 const ulong g = kIq2xsGrid[q16 & 511u];
-                const uint signs = kIq2xsSigns[q16 >> 9];
+                const uint signs = iq_signs(q16 >> 9);
                 const half4 w0 = iq_unpack4_h(uint(g), signs & 0xFu);
                 const half4 w1 = iq_unpack4_h(uint(g >> 32), signs >> 4);
                 a0 += float(dot(w0, x0[2 * l + 0])) + float(dot(w1, x0[2 * l + 1]));
@@ -1382,7 +1377,7 @@ inline void dot_unit_half3(uint type, device const uchar* row, uint u,
             for (uint l = 2; l < 4; ++l) {
                 const uint q16 = qs[l];
                 const ulong g = kIq2xsGrid[q16 & 511u];
-                const uint signs = kIq2xsSigns[q16 >> 9];
+                const uint signs = iq_signs(q16 >> 9);
                 const half4 w0 = iq_unpack4_h(uint(g), signs & 0xFu);
                 const half4 w1 = iq_unpack4_h(uint(g >> 32), signs >> 4);
                 a1 += float(dot(w0, x0[2 * l + 0])) + float(dot(w1, x0[2 * l + 1]));
@@ -1439,7 +1434,7 @@ inline void dot_unit_half3(uint type, device const uchar* row, uint u,
             float a0 = 0.0f, b0 = 0.0f, c0 = 0.0f;
             #pragma unroll
             for (uint l = 0; l < 4; ++l) {
-                const uint signs = kIq2xsSigns[(aux32 >> (7 * l)) & 127u];
+                const uint signs = iq_signs((aux32 >> (7 * l)) & 127u);
                 const half4 w0 = iq_unpack4_h(kIq3xxsGrid[qs[2 * l + 0]], signs & 0xFu);
                 const half4 w1 = iq_unpack4_h(kIq3xxsGrid[qs[2 * l + 1]], signs >> 4);
                 a0 += float(dot(w0, x0[2 * l + 0])) + float(dot(w1, x0[2 * l + 1]));
@@ -1705,9 +1700,11 @@ inline float tg_sum(float v, threadgroup float* scratch, uint tid, uint n_thread
     if (n_threads <= 32) return v;
     if ((tid & 31u) == 0u) scratch[tid >> 5] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float t = 0.0f;
     const uint n_sg = (n_threads + 31u) >> 5;
-    for (uint i = 0; i < n_sg; ++i) t += scratch[i];
+    const uint lane = tid & 31u;
+    float w = 0.0f;
+    for (uint i = lane; i < n_sg; i += 32u) w += scratch[i];
+    const float t = simd_sum(w);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return t;
 }
@@ -1717,9 +1714,11 @@ inline float2 tg_sum2(float2 v, threadgroup float2* scratch, uint tid, uint n_th
     if (n_threads <= 32) return v;
     if ((tid & 31u) == 0u) scratch[tid >> 5] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float2 t = float2(0.0f);
     const uint n_sg = (n_threads + 31u) >> 5;
-    for (uint i = 0; i < n_sg; ++i) t += scratch[i];
+    const uint lane = tid & 31u;
+    float2 w = float2(0.0f);
+    for (uint i = lane; i < n_sg; i += 32u) w += scratch[i];
+    const float2 t = float2(simd_sum(w.x), simd_sum(w.y));
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return t;
 }

@@ -24,16 +24,39 @@
 
 namespace sillycon {
 
+namespace {
+struct FenceGreater {
+    template <typename T>
+    bool operator()(const T& a, const T& b) const noexcept {
+        return a.retire_fence > b.retire_fence;
+    }
+};
+}  // namespace
+
 JitGarbageCollector::JitGarbageCollector(FirstSlotAllocator& allocator, uint64_t purge_grace_epochs)
     : allocator_(allocator), purge_grace_epochs_(purge_grace_epochs), pending_(4096) {}
 
 void JitGarbageCollector::defer_free(uint32_t slot_id, uint64_t retire_fence) {
     std::lock_guard<std::mutex> lock(mu_);
     PendingSlot item{slot_id, retire_fence};
-    if (!pending_.try_push(item)) [[unlikely]] {
-        overflow_.push_back(item);
+    if (ring_monotonic_ && heap_.empty() &&
+        (pending_.empty() || retire_fence >= last_ring_fence_) &&
+        pending_.try_push(item)) [[likely]] {
+        last_ring_fence_ = retire_fence;
+    } else {
+        // Out-of-order fence or ring full: transition remaining ring items into O(log P) min-heap.
+        if (!pending_.empty()) {
+            PendingSlot tmp{};
+            while (pending_.try_pop(tmp)) {
+                heap_.push_back(tmp);
+                std::push_heap(heap_.begin(), heap_.end(), FenceGreater{});
+            }
+        }
+        ring_monotonic_ = false;
+        heap_.push_back(item);
+        std::push_heap(heap_.begin(), heap_.end(), FenceGreater{});
     }
-    stats_.pending_retirements = pending_.size() + overflow_.size();
+    stats_.pending_retirements = pending_.size() + heap_.size();
 }
 
 size_t JitGarbageCollector::collect(uint64_t completed_fence, bool aggressive_purge) {
@@ -41,36 +64,30 @@ size_t JitGarbageCollector::collect(uint64_t completed_fence, bool aggressive_pu
     ++epoch_;
     ++stats_.collection_cycles;
 
+    reclaim_scratch_.clear();
+    // O(K) monotonic FIFO fast-path (O(1) when front fence > completed_fence).
+    while (const PendingSlot* front = pending_.peek_front()) {
+        if (front->retire_fence > completed_fence) break;
+        reclaim_scratch_.push_back(front->slot_id);
+        pending_.pop_front();
+    }
+    // O(K log P) min-heap path for out-of-order or overflow retirements.
+    while (!heap_.empty() && heap_.front().retire_fence <= completed_fence) {
+        reclaim_scratch_.push_back(heap_.front().slot_id);
+        std::pop_heap(heap_.begin(), heap_.end(), FenceGreater{});
+        heap_.pop_back();
+    }
+    if (heap_.empty() && pending_.empty()) {
+        ring_monotonic_ = true;
+        last_ring_fence_ = 0;
+    }
+
     size_t reclaimed_now = 0;
-    size_t count = pending_.size();
-    for (size_t i = 0; i < count; ++i) {
-        PendingSlot item{};
-        if (!pending_.try_pop(item)) [[unlikely]] break;
-        if (item.retire_fence <= completed_fence) [[likely]] {
-            if (allocator_.free_slot(item.slot_id, epoch_)) [[likely]] {
-                ++reclaimed_now;
-                ++stats_.reclaimed_slots;
-            }
-        } else {
-            pending_.try_push(item);
-        }
+    if (!reclaim_scratch_.empty()) {
+        reclaimed_now = allocator_.free_slots_batch(reclaim_scratch_.data(), reclaim_scratch_.size(), epoch_);
+        stats_.reclaimed_slots += reclaimed_now;
     }
-    if (!overflow_.empty()) [[unlikely]] {
-        size_t keep = 0;
-        for (size_t i = 0; i < overflow_.size(); ++i) {
-            const auto& item = overflow_[i];
-            if (item.retire_fence <= completed_fence) {
-                if (allocator_.free_slot(item.slot_id, epoch_)) {
-                    ++reclaimed_now;
-                    ++stats_.reclaimed_slots;
-                }
-            } else if (!pending_.try_push(item)) {
-                overflow_[keep++] = item;
-            }
-        }
-        overflow_.resize(keep);
-    }
-    stats_.pending_retirements = pending_.size() + overflow_.size();
+    stats_.pending_retirements = pending_.size() + heap_.size();
 
     uint64_t grace = aggressive_purge ? 0 : purge_grace_epochs_;
     size_t purged = allocator_.purge_idle_tail_slabs(epoch_, grace);

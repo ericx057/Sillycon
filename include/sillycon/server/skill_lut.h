@@ -79,14 +79,26 @@ private:
         uint32_t pad = 0;
     };
 
+    // Flat open-addressed trigram table -> CSR posting slice for sub-linear find().
+    struct TrigramSlot {
+        uint32_t key = 0;       // 0 = empty; valid 24-bit trigram packed with bit 24 set
+        uint32_t post_off = 0;
+        uint32_t post_len = 0;
+    };
+
     [[nodiscard]] SkillView view_for(const Record& rec) const noexcept;
     void rehash(size_t new_slot_count);
     void maybe_compact();
+    void rebuild_trigram_index();
+    [[nodiscard]] const TrigramSlot* lookup_trigram(uint32_t key) const noexcept;
 
     std::vector<Record> records_;
     std::vector<Slot> table_;
     std::vector<uint8_t> arena_;
     size_t dead_arena_bytes_ = 0;
+    std::vector<TrigramSlot> trigram_table_;
+    std::vector<uint32_t> trigram_postings_;
+    bool trigram_valid_ = false;
 };
 
 }  // namespace sillycon

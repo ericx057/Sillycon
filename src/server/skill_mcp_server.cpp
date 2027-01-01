@@ -76,60 +76,63 @@ JsonValue make_tool_text_result(std::string text, bool is_error) {
     return JsonValue(std::move(result));
 }
 
-JsonValue build_tools_list_result() {
-    JsonValue::Object find_query_prop;
-    find_query_prop["type"] = "string";
-    find_query_prop["description"] = "Keyword or phrase to search skills.";
+const JsonValue& build_tools_list_result() {
+    static const JsonValue kCached = [] {
+        JsonValue::Object find_query_prop;
+        find_query_prop["type"] = "string";
+        find_query_prop["description"] = "Keyword or phrase to search skills.";
 
-    JsonValue::Object find_limit_prop;
-    find_limit_prop["type"] = "integer";
-    find_limit_prop["description"] = "Maximum number of matching skills to return (1-20, default 5).";
-    find_limit_prop["default"] = kDefaultFindLimit;
+        JsonValue::Object find_limit_prop;
+        find_limit_prop["type"] = "integer";
+        find_limit_prop["description"] = "Maximum number of matching skills to return (1-20, default 5).";
+        find_limit_prop["default"] = kDefaultFindLimit;
 
-    JsonValue::Object find_props;
-    find_props["query"] = JsonValue(std::move(find_query_prop));
-    find_props["limit"] = JsonValue(std::move(find_limit_prop));
+        JsonValue::Object find_props;
+        find_props["query"] = JsonValue(std::move(find_query_prop));
+        find_props["limit"] = JsonValue(std::move(find_limit_prop));
 
-    JsonValue::Array find_required;
-    find_required.push_back("query");
+        JsonValue::Array find_required;
+        find_required.push_back("query");
 
-    JsonValue::Object find_schema;
-    find_schema["type"] = "object";
-    find_schema["properties"] = JsonValue(std::move(find_props));
-    find_schema["required"] = JsonValue(std::move(find_required));
+        JsonValue::Object find_schema;
+        find_schema["type"] = "object";
+        find_schema["properties"] = JsonValue(std::move(find_props));
+        find_schema["required"] = JsonValue(std::move(find_required));
 
-    JsonValue::Object find_tool;
-    find_tool["name"] = "find_skills";
-    find_tool["description"] = "Search available skills by keyword in the O(1) skill LUT.";
-    find_tool["inputSchema"] = JsonValue(std::move(find_schema));
+        JsonValue::Object find_tool;
+        find_tool["name"] = "find_skills";
+        find_tool["description"] = "Search available skills by keyword in the O(1) skill LUT.";
+        find_tool["inputSchema"] = JsonValue(std::move(find_schema));
 
-    JsonValue::Object load_name_prop;
-    load_name_prop["type"] = "string";
-    load_name_prop["description"] = "Exact skill name from find_skills.";
+        JsonValue::Object load_name_prop;
+        load_name_prop["type"] = "string";
+        load_name_prop["description"] = "Exact skill name from find_skills.";
 
-    JsonValue::Object load_props;
-    load_props["name"] = JsonValue(std::move(load_name_prop));
+        JsonValue::Object load_props;
+        load_props["name"] = JsonValue(std::move(load_name_prop));
 
-    JsonValue::Array load_required;
-    load_required.push_back("name");
+        JsonValue::Array load_required;
+        load_required.push_back("name");
 
-    JsonValue::Object load_schema;
-    load_schema["type"] = "object";
-    load_schema["properties"] = JsonValue(std::move(load_props));
-    load_schema["required"] = JsonValue(std::move(load_required));
+        JsonValue::Object load_schema;
+        load_schema["type"] = "object";
+        load_schema["properties"] = JsonValue(std::move(load_props));
+        load_schema["required"] = JsonValue(std::move(load_required));
 
-    JsonValue::Object load_tool;
-    load_tool["name"] = "load_skill";
-    load_tool["description"] = "Load full SKILL.md instructions for a skill by exact name (O(1) LUT lookup).";
-    load_tool["inputSchema"] = JsonValue(std::move(load_schema));
+        JsonValue::Object load_tool;
+        load_tool["name"] = "load_skill";
+        load_tool["description"] = "Load full SKILL.md instructions for a skill by exact name (O(1) LUT lookup).";
+        load_tool["inputSchema"] = JsonValue(std::move(load_schema));
 
-    JsonValue::Array tools;
-    tools.push_back(JsonValue(std::move(find_tool)));
-    tools.push_back(JsonValue(std::move(load_tool)));
+        JsonValue::Array tools;
+        tools.push_back(JsonValue(std::move(find_tool)));
+        tools.push_back(JsonValue(std::move(load_tool)));
 
-    JsonValue::Object result;
-    result["tools"] = JsonValue(std::move(tools));
-    return JsonValue(std::move(result));
+        JsonValue::Object result;
+        result["tools"] = JsonValue(std::move(tools));
+        return JsonValue(std::move(result));
+    }();
+    return kCached;
 }
 
 JsonValue build_initialize_result(const JsonValue* params) {
@@ -167,17 +170,32 @@ bool read_bounded_line(std::istream& in, std::string& out, size_t max_bytes, boo
     exceeded = false;
     if (!in.good()) return false;
 
-    int ch = in.get();
-    if (ch == std::char_traits<char>::eof()) return false;
-
-    while (ch != std::char_traits<char>::eof() && ch != '\n') {
-        if (out.size() < max_bytes) {
-            out.push_back(static_cast<char>(ch));
-        } else {
-            exceeded = true;
+    char buf[4096];
+    bool any = false;
+    while (in.good()) {
+        in.getline(buf, sizeof(buf));
+        const std::streamsize got = in.gcount();
+        if (got == 0 && in.eof()) break;
+        any = true;
+        const bool hit_newline = !in.fail() || in.eof();
+        // When getline hits '\n', gcount() includes the delimiter (not stored in buf).
+        const size_t chunk_len = (!in.fail() && !in.eof() && got > 0) ? static_cast<size_t>(got - 1)
+                                                                       : static_cast<size_t>(got);
+        if (!exceeded) {
+            if (out.size() + chunk_len <= max_bytes) {
+                out.append(buf, chunk_len);
+            } else {
+                const size_t rem = max_bytes - out.size();
+                if (rem > 0) out.append(buf, rem);
+                exceeded = true;
+            }
         }
-        ch = in.get();
+        if (hit_newline) break;
+        if (in.fail() && !in.eof()) {
+            in.clear();
+        }
     }
+    if (!any) return false;
     if (!exceeded && !out.empty() && out.back() == '\r') {
         out.pop_back();
     }

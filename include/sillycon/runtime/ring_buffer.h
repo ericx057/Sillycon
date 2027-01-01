@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <type_traits>
 #include <utility>
 
 namespace sillycon {
@@ -109,6 +110,10 @@ public:
     }
 
     void clear() {
+        if constexpr (std::is_trivially_destructible_v<T>) {
+            head_ = tail_;
+            return;
+        }
         while (!empty()) {
             std::destroy_at(slot_ptr(head_ & mask_));
             ++head_;

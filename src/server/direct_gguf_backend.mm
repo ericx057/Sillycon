@@ -100,17 +100,28 @@ uint32_t sample_from_raw_logits(
     for (uint32_t i = 0; i < k; ++i) heap.push_back({raw[i], i});
     std::make_heap(heap.begin(), heap.end(), min_cmp);
 
+    auto sift_down = [](Cand* h, uint32_t sz, uint32_t i) noexcept {
+        while (true) {
+            uint32_t l = (i << 1) + 1u;
+            if (l >= sz) break;
+            uint32_t r = l + 1u;
+            uint32_t sm = (r < sz && h[r].val < h[l].val) ? r : l;
+            if (h[i].val <= h[sm].val) break;
+            std::swap(h[i], h[sm]);
+            i = sm;
+        }
+    };
+
     float threshold = heap.front().val;
     for (uint32_t i = k; i < n_vocab; ++i) {
         const float v = raw[i];
         if (v > threshold) [[unlikely]] {
-            std::pop_heap(heap.begin(), heap.end(), min_cmp);
-            heap.back() = {v, i};
-            std::push_heap(heap.begin(), heap.end(), min_cmp);
+            heap[0] = {v, i};
+            sift_down(heap.data(), k, 0u);
             threshold = heap.front().val;
         }
     }
-    std::sort(heap.begin(), heap.end(), [](const Cand& a, const Cand& b) { return a.val > b.val; });
+    std::sort_heap(heap.begin(), heap.end(), min_cmp);
 
     if (softcap > 0.0f) {
         for (auto& c : heap) c.val = softcap * std::tanh(c.val / softcap);
@@ -129,7 +140,7 @@ uint32_t sample_from_raw_logits(
     if (total <= 0.0) return heap[0].id;
 
     const float inv_total = static_cast<float>(1.0 / total);
-    float cum = 0.0f;
+    double cum = 0.0;
     uint32_t keep = 0;
     for (uint32_t i = 0; i < k; ++i) {
         weights[i] *= inv_total;
@@ -137,9 +148,7 @@ uint32_t sample_from_raw_logits(
         keep = i + 1;
         if (cum >= params.top_p) break;
     }
-    double norm = 0.0;
-    for (uint32_t i = 0; i < keep; ++i) norm += weights[i];
-    std::uniform_real_distribution<double> dist(0.0, norm);
+    std::uniform_real_distribution<double> dist(0.0, cum);
     const double r = dist(rng);
     double acc = 0.0;
     for (uint32_t i = 0; i < keep; ++i) {
@@ -230,30 +239,30 @@ Result<GenerationResult> run_generation(
         MatchTier best_tier = MatchTier::None;
         size_t best_len = 0;
 
-        const size_t live_common = common_prefix_len(cached_tokens, prompt_tokens);
-        if (!cached_tokens.empty() && live_common == cached_tokens.size() && live_common < p_len) {
+        // O(1) length + endpoint fast-reject before vectorized memcmp prefix verification.
+        auto is_better_strict_prefix = [&](const std::vector<uint32_t>& cand) noexcept -> bool {
+            const size_t n = cand.size();
+            if (n == 0 || n <= best_len || n >= p_len) return false;
+            if (cand[n - 1] != prompt_tokens[n - 1] || cand[0] != prompt_tokens[0]) return false;
+            return std::memcmp(cand.data(), prompt_tokens.data(), n * sizeof(uint32_t)) == 0;
+        };
+
+        if (is_better_strict_prefix(cached_tokens)) {
             best_tier = MatchTier::Live;
-            best_len = live_common;
+            best_len = cached_tokens.size();
         }
-        if (prefix_state && !prefix_state->prefill_snap.tokens.empty()) {
-            const size_t c = common_prefix_len(prefix_state->prefill_snap.tokens, prompt_tokens);
-            if (c == prefix_state->prefill_snap.tokens.size() && c < p_len && c > best_len) {
-                best_tier = MatchTier::LiveEphem;
-                best_len = c;
-            }
+        if (prefix_state && is_better_strict_prefix(prefix_state->prefill_snap.tokens)) {
+            best_tier = MatchTier::LiveEphem;
+            best_len = prefix_state->prefill_snap.tokens.size();
         }
         if (prefix_state && !prefix_state->stashed_full.tokens.empty()) {
-            const size_t c1 = common_prefix_len(prefix_state->stashed_full.tokens, prompt_tokens);
-            if (c1 == prefix_state->stashed_full.tokens.size() && c1 < p_len && c1 > best_len) {
+            if (is_better_strict_prefix(prefix_state->stashed_full.tokens)) {
                 best_tier = MatchTier::StashFull;
-                best_len = c1;
+                best_len = prefix_state->stashed_full.tokens.size();
             }
-            if (!prefix_state->stashed_prefill_ephem.tokens.empty()) {
-                const size_t c2 = common_prefix_len(prefix_state->stashed_prefill_ephem.tokens, prompt_tokens);
-                if (c2 == prefix_state->stashed_prefill_ephem.tokens.size() && c2 < p_len && c2 > best_len) {
-                    best_tier = MatchTier::StashPrefill;
-                    best_len = c2;
-                }
+            if (is_better_strict_prefix(prefix_state->stashed_prefill_ephem.tokens)) {
+                best_tier = MatchTier::StashPrefill;
+                best_len = prefix_state->stashed_prefill_ephem.tokens.size();
             }
         }
 

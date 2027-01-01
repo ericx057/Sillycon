@@ -222,33 +222,46 @@ uint32_t SpeculativeDecoder::sample_from_logits(const std::vector<float>& logits
         return tok;
     }
 
-    if (!out_prob && params.top_k > 0 && params.top_k < logits.size()) {
+    struct Cand {
+        float val;
+        uint32_t id;
+    };
+    auto min_cmp = [](const Cand& a, const Cand& b) noexcept { return a.val > b.val; };
+    auto sift_down = [](Cand* h, uint32_t sz, uint32_t i) noexcept {
+        while (true) {
+            uint32_t l = (i << 1) + 1u;
+            if (l >= sz) break;
+            uint32_t r = l + 1u;
+            uint32_t sm = (r < sz && h[r].val < h[l].val) ? r : l;
+            if (h[i].val <= h[sm].val) break;
+            std::swap(h[i], h[sm]);
+            i = sm;
+        }
+    };
+
+    const float* lp = logits.data();
+    const uint32_t n = static_cast<uint32_t>(logits.size());
+    const float inv_t = 1.0f / params.temperature;
+
+    // O(V + k log k) top-k min-heap path (works for both out_prob == nullptr and out_prob != nullptr).
+    if (params.top_k > 0 && params.top_k < n) {
         const uint32_t k = params.top_k;
-        struct Cand {
-            float val;
-            uint32_t id;
-        };
-        auto min_cmp = [](const Cand& a, const Cand& b) { return a.val > b.val; };
         thread_local std::vector<Cand> heap;
         heap.clear();
         heap.reserve(k);
-        for (uint32_t i = 0; i < k; ++i) heap.push_back({logits[i], i});
+        for (uint32_t i = 0; i < k; ++i) heap.push_back({lp[i], i});
         std::make_heap(heap.begin(), heap.end(), min_cmp);
-        const float* lp = logits.data();
-        const uint32_t n = static_cast<uint32_t>(logits.size());
         float threshold = heap.front().val;
         for (uint32_t i = k; i < n; ++i) {
             if (lp[i] > threshold) [[unlikely]] {
-                std::pop_heap(heap.begin(), heap.end(), min_cmp);
-                heap.back() = {lp[i], i};
-                std::push_heap(heap.begin(), heap.end(), min_cmp);
+                heap[0] = {lp[i], i};
+                sift_down(heap.data(), k, 0u);
                 threshold = heap.front().val;
             }
         }
-        std::sort(heap.begin(), heap.end(), [](const Cand& a, const Cand& b) { return a.val > b.val; });
+        std::sort_heap(heap.begin(), heap.end(), min_cmp);
 
         const float max_v = heap[0].val;
-        const float inv_t = 1.0f / params.temperature;
         thread_local std::vector<float> weights;
         weights.resize(k);
         double total = 0.0;
@@ -257,40 +270,94 @@ uint32_t SpeculativeDecoder::sample_from_logits(const std::vector<float>& logits
             weights[i] = e;
             total += e;
         }
-        if (total <= 0.0) return heap[0].id;
-        float inv_total = static_cast<float>(1.0 / total);
-        float cum = 0.0f;
+        if (total <= 0.0) {
+            if (out_prob) *out_prob = 1.0f;
+            return heap[0].id;
+        }
+        double full_sum = total;
+        if (out_prob) {
+            full_sum = 0.0;
+            for (uint32_t i = 0; i < n; ++i) full_sum += std::exp((lp[i] - max_v) * inv_t);
+        }
+        const double inv_total = 1.0 / total;
+        double cum = 0.0;
         uint32_t keep = 0;
         for (uint32_t i = 0; i < k; ++i) {
-            weights[i] *= inv_total;
-            cum += weights[i];
+            const double p_rel = weights[i] * inv_total;
+            weights[i] = static_cast<float>(p_rel);
+            cum += p_rel;
             keep = i + 1;
             if (cum >= params.top_p) break;
         }
-        double norm = 0.0;
-        for (uint32_t i = 0; i < keep; ++i) norm += weights[i];
-        std::uniform_real_distribution<double> dist(0.0, norm);
+        std::uniform_real_distribution<double> dist(0.0, cum);
         double r = dist(rng);
         double acc = 0.0;
+        uint32_t chosen_idx = keep - 1;
         for (uint32_t i = 0; i < keep; ++i) {
             acc += weights[i];
-            if (r <= acc) return heap[i].id;
+            if (r <= acc) { chosen_idx = i; break; }
         }
-        return heap[keep - 1].id;
+        if (out_prob) {
+            *out_prob = static_cast<float>(std::exp((heap[chosen_idx].val - max_v) * inv_t) / full_sum);
+        }
+        return heap[chosen_idx].id;
     }
 
+    // top_k == 0 (pure top-p): O(V) top-256 nucleus fast-path avoids O(V log V) full-vocab sort.
     thread_local std::vector<float> probs;
-    thread_local std::vector<uint32_t> idx;
     softmax_temperature_into(logits, params.temperature, probs);
+    constexpr uint32_t kFastCap = 256u;
+    if (n > kFastCap && params.top_p < 1.0f) {
+        thread_local std::vector<Cand> top;
+        top.clear();
+        top.reserve(kFastCap);
+        for (uint32_t i = 0; i < kFastCap; ++i) top.push_back({probs[i], i});
+        std::make_heap(top.begin(), top.end(), min_cmp);
+        float threshold = top.front().val;
+        const float* pp = probs.data();
+        for (uint32_t i = kFastCap; i < n; ++i) {
+            if (pp[i] > threshold) [[unlikely]] {
+                top[0] = {pp[i], i};
+                sift_down(top.data(), kFastCap, 0u);
+                threshold = top.front().val;
+            }
+        }
+        double fast_sum = 0.0;
+        for (const auto& c : top) fast_sum += c.val;
+        if (fast_sum >= params.top_p) [[likely]] {
+            std::sort_heap(top.begin(), top.end(), min_cmp);
+            double cum = 0.0;
+            size_t keep = 0;
+            for (; keep < kFastCap; ++keep) {
+                cum += top[keep].val;
+                if (cum >= params.top_p && keep > 0) {
+                    ++keep;
+                    break;
+                }
+            }
+            size_t n_keep = std::max<size_t>(keep, 1);
+            double total = 0.0;
+            for (size_t i = 0; i < n_keep; ++i) total += top[i].val;
+            std::uniform_real_distribution<double> dist(0.0, total);
+            double r = dist(rng);
+            double acc = 0.0;
+            for (size_t i = 0; i < n_keep; ++i) {
+                acc += top[i].val;
+                if (r <= acc) {
+                    if (out_prob) *out_prob = top[i].val;
+                    return top[i].id;
+                }
+            }
+            if (out_prob) *out_prob = top[n_keep - 1].val;
+            return top[n_keep - 1].id;
+        }
+    }
+
+    // Exact fallback for ultra-flat distributions or top_p == 1.0.
+    thread_local std::vector<uint32_t> idx;
     idx.resize(probs.size());
     std::iota(idx.begin(), idx.end(), 0u);
-    uint32_t k = params.top_k > 0 ? std::min<uint32_t>(params.top_k, static_cast<uint32_t>(probs.size()))
-                                  : static_cast<uint32_t>(probs.size());
     auto cmp = [&](uint32_t a, uint32_t b) { return probs[a] > probs[b]; };
-    if (k < idx.size()) {
-        std::nth_element(idx.begin(), idx.begin() + k, idx.end(), cmp);
-        idx.resize(k);
-    }
     std::sort(idx.begin(), idx.end(), cmp);
 
     float cum = 0.0f;
@@ -345,15 +412,21 @@ Result<std::vector<std::pair<uint32_t, float>>> SpeculativeDecoder::propose_with
         if (!cap) return cap.error();
     }
 
-    std::vector<uint32_t> cur = history;
+    thread_local std::vector<uint32_t> cur;
+    cur.assign(history.begin(), history.end());
+    cur.reserve(history.size() + cfg_.max_draft_tokens);
     std::vector<std::pair<uint32_t, float>> drafts;
+    drafts.reserve(cfg_.max_draft_tokens);
 
     bool greedy = (params.temperature <= 1e-5f);
     if (synced < cur.size()) {
         VarlenBatchInput pre;
+        const size_t n_pre = cur.size() - synced;
+        pre.token_ids.reserve(n_pre);
+        pre.token_seq_local_id.assign(n_pre, 0);
+        pre.token_positions.reserve(n_pre);
         for (uint32_t p = synced; p < cur.size(); ++p) {
             pre.token_ids.push_back(cur[p]);
-            pre.token_seq_local_id.push_back(0);
             pre.token_positions.push_back(p);
         }
         pre.seq_ids = {seq_id};
@@ -372,20 +445,25 @@ Result<std::vector<std::pair<uint32_t, float>>> SpeculativeDecoder::propose_with
         cur.push_back(tok);
     }
 
+    // Reuse a single pre-sized VarlenBatchInput across all draft steps (zero per-step allocations).
+    VarlenBatchInput dec;
+    dec.token_ids.resize(1);
+    dec.token_seq_local_id = {0};
+    dec.token_positions.resize(1);
+    dec.seq_ids = {seq_id};
+    dec.seq_kv_lens.resize(1);
+    dec.all_single_token_decode = true;
+    dec.compute_argmax_only = greedy;
+    dec.logit_token_indices = {0};
+
     while (drafts.size() < cfg_.max_draft_tokens) {
         uint32_t pos = static_cast<uint32_t>(cur.size() - 1);
         auto cap = draft_kv_->ensure_capacity(seq_id, pos + 1, epoch);
         if (!cap) break;
 
-        VarlenBatchInput dec;
-        dec.token_ids = {cur.back()};
-        dec.token_seq_local_id = {0};
-        dec.token_positions = {pos};
-        dec.seq_ids = {seq_id};
-        dec.seq_kv_lens = {pos + 1};
-        dec.all_single_token_decode = true;
-        dec.compute_argmax_only = greedy;
-        dec.logit_token_indices = {0};
+        dec.token_ids[0] = cur.back();
+        dec.token_positions[0] = pos;
+        dec.seq_kv_lens[0] = pos + 1;
         auto res = draft_model_->forward(dec, *draft_kv_);
         if (!res) return res.error();
         draft_kv_->commit_tokens(seq_id, cur);

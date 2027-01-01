@@ -90,7 +90,15 @@ void CommandBatch::end_encoder() {
         [enc endEncoding];
         CFRelease(encoder_);
         encoder_ = nullptr;
+        last_pso_ = nullptr;
     }
+}
+
+void CommandBatch::bind_pipeline(void* pso) {
+    if (pso == last_pso_ || encoder_ == nullptr) return;
+    last_pso_ = pso;
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder_;
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso];
 }
 
 uint64_t CommandBatch::commit_async() {
@@ -170,7 +178,7 @@ Result<void> KernelRunner::encode_linear(CommandBatch& batch,
     GemvParams params{m, w.out_features, w.in_features, groups_per_row};
 
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)batch.raw_encoder();
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_res.value()];
+    batch.bind_pipeline(pso_res.value());
     BufferView views[6] = {x, w.weight, w.scales, w.biases, y, residual};
     bind_buffers(enc, views, dummy_buf_.raw_handle());
     [enc setBytes:&params length:sizeof(params) atIndex:6];
@@ -241,7 +249,7 @@ Result<void> KernelRunner::encode_fused_rmsnorm_qkv(CommandBatch& batch,
     };
 
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)batch.raw_encoder();
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_res.value()];
+    batch.bind_pipeline(pso_res.value());
     BufferView views[14] = {
         x, norm_w,
         wq.weight, wq.scales, wq.biases,
@@ -286,7 +294,7 @@ Result<void> KernelRunner::encode_fused_rmsnorm_gate_up_swiglu(CommandBatch& bat
     };
 
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)batch.raw_encoder();
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_res.value()];
+    batch.bind_pipeline(pso_res.value());
     BufferView views[9] = {
         x, norm_w,
         w_gate.weight, w_gate.scales, w_gate.biases,
@@ -338,7 +346,7 @@ Result<void> KernelRunner::encode_single_pass_flash_decode(CommandBatch& batch,
     };
 
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)batch.raw_encoder();
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_res.value()];
+    batch.bind_pipeline(pso_res.value());
     BufferView views[8] = {q, k_pool, v_pool, k_scales, v_scales, seq_lens, block_tables, out};
     bind_buffers(enc, views, dummy_buf_.raw_handle());
     [enc setBytes:&params length:sizeof(params) atIndex:8];
@@ -364,7 +372,7 @@ Result<void> KernelRunner::encode_rmsnorm(CommandBatch& batch,
 
     RmsNormParams params{rows, hidden, eps};
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)batch.raw_encoder();
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_res.value()];
+    batch.bind_pipeline(pso_res.value());
     BufferView views[4] = {x, residual, weight, out};
     bind_buffers(enc, views, dummy_buf_.raw_handle());
     [enc setBytes:&params length:sizeof(params) atIndex:4];
@@ -406,7 +414,7 @@ Result<void> KernelRunner::encode_rope_kv_write(CommandBatch& batch,
 
     RopeKvParams params{total_tokens, num_q_heads, num_kv_heads, max_blocks_per_seq, rope_theta, rms_eps};
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)batch.raw_encoder();
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_res.value()];
+    batch.bind_pipeline(pso_res.value());
     BufferView views[12] = {q, k, v, q_norm_w, k_norm_w, k_pool, v_pool,
                             k_scales, v_scales, token_seq_id, token_pos, block_tables};
     bind_buffers(enc, views, dummy_buf_.raw_handle());
@@ -446,7 +454,7 @@ Result<void> KernelRunner::encode_varlen_flash_attn(CommandBatch& batch,
         1.0f / std::sqrt(static_cast<float>(head_dim))
     };
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)batch.raw_encoder();
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_res.value()];
+    batch.bind_pipeline(pso_res.value());
     BufferView views[9] = {q, k_pool, v_pool, k_scales, v_scales,
                            token_seq_id, token_pos, block_tables, out};
     bind_buffers(enc, views, dummy_buf_.raw_handle());
@@ -497,7 +505,7 @@ Result<void> KernelRunner::encode_paged_flash_decode(CommandBatch& batch,
     ReduceParams rparams{batch_size, num_q_heads, num_splits};
 
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)batch.raw_encoder();
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)dec_pso.value()];
+    batch.bind_pipeline(dec_pso.value());
     BufferView views[10] = {q, k_pool, v_pool, k_scales, v_scales,
                             seq_lens, block_tables, partial_out, partial_m, partial_l};
     bind_buffers(enc, views, dummy_buf_.raw_handle());
@@ -505,7 +513,7 @@ Result<void> KernelRunner::encode_paged_flash_decode(CommandBatch& batch,
     [enc dispatchThreadgroups:MTLSizeMake(num_splits, num_q_heads, batch_size)
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)red_pso.value()];
+    batch.bind_pipeline(red_pso.value());
     BufferView rviews[4] = {partial_out, partial_m, partial_l, out};
     bind_buffers(enc, rviews, dummy_buf_.raw_handle());
     [enc setBytes:&rparams length:sizeof(rparams) atIndex:4];
@@ -526,7 +534,7 @@ Result<void> KernelRunner::encode_swiglu(CommandBatch& batch,
 
     SwiGluParams params{total_elems};
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)batch.raw_encoder();
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_res.value()];
+    batch.bind_pipeline(pso_res.value());
     BufferView views[3] = {gate, up, out};
     bind_buffers(enc, views, dummy_buf_.raw_handle());
     [enc setBytes:&params length:sizeof(params) atIndex:3];
@@ -553,7 +561,7 @@ Result<void> KernelRunner::encode_residual_probe(CommandBatch& batch,
 
     ProbeParams params{hidden, num_classes, token_offset};
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)batch.raw_encoder();
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_res.value()];
+    batch.bind_pipeline(pso_res.value());
     BufferView views[4] = {hidden_states, probe_weights, probe_bias, scores_out};
     bind_buffers(enc, views, dummy_buf_.raw_handle());
     [enc setBytes:&params length:sizeof(params) atIndex:4];
@@ -577,7 +585,7 @@ Result<void> KernelRunner::encode_embedding(CommandBatch& batch,
     uint32_t groups_per_row = (embed_table.in_features + spec.group_size - 1u) / spec.group_size;
     EmbedParams params{num_tokens, embed_table.in_features, groups_per_row};
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)batch.raw_encoder();
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_res.value()];
+    batch.bind_pipeline(pso_res.value());
     BufferView views[5] = {token_ids, embed_table.weight, embed_table.scales, embed_table.biases, out};
     bind_buffers(enc, views, dummy_buf_.raw_handle());
     [enc setBytes:&params length:sizeof(params) atIndex:5];
@@ -598,7 +606,7 @@ Result<void> KernelRunner::encode_argmax(CommandBatch& batch,
 
     ArgmaxParams params{rows, vocab};
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)batch.raw_encoder();
-    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_res.value()];
+    batch.bind_pipeline(pso_res.value());
     BufferView views[2] = {logits, out_tokens};
     bind_buffers(enc, views, dummy_buf_.raw_handle());
     [enc setBytes:&params length:sizeof(params) atIndex:2];

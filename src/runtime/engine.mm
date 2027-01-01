@@ -421,14 +421,13 @@ Result<std::vector<GenerationResult>> InferenceEngine::generate_batch(
     scfg.max_queued_requests = std::max<uint32_t>(256u, static_cast<uint32_t>(prompts.size()));
     ContinuousBatchScheduler scheduler(scfg);
 
-    std::unordered_map<uint64_t, size_t> id_to_idx;
+    const uint64_t base_req_id = next_req_id_;
     for (size_t i = 0; i < prompts.size(); ++i) {
         GenerationRequest req;
         req.request_id = next_req_id_++;
         req.prompt_tokens = tokenizer_.encode(prompts[i], true);
         if (req.prompt_tokens.empty()) req.prompt_tokens.push_back(tokenizer_.bos_id());
         req.params = params;
-        id_to_idx[req.request_id] = i;
         auto enq = scheduler.enqueue(std::move(req));
         if (!enq) return enq.error();
     }
@@ -457,10 +456,18 @@ Result<std::vector<GenerationResult>> InferenceEngine::generate_batch(
     active_indices.reserve(cfg_.max_batch_seqs);
     emits.reserve(cfg_.max_batch_seqs);
 
+    VarlenBatchInput batch;
+    batch.token_ids.reserve(cfg_.max_batch_tokens);
+    batch.token_seq_local_id.reserve(cfg_.max_batch_tokens);
+    batch.token_positions.reserve(cfg_.max_batch_tokens);
+    batch.seq_ids.reserve(cfg_.max_batch_seqs);
+    batch.seq_kv_lens.reserve(cfg_.max_batch_seqs);
+    batch.logit_token_indices.reserve(cfg_.max_batch_seqs);
+
     while (scheduler.has_work()) {
         auto t_step0 = std::chrono::steady_clock::now();
         scheduler.admit_waiting(*kv_cache_, ++epoch_);
-        auto batch = scheduler.build_next_step_batch(active_indices, emits, *kv_cache_, ++epoch_);
+        scheduler.build_next_step_batch_into(batch, active_indices, emits, *kv_cache_, ++epoch_);
         if (batch.token_ids.empty()) [[unlikely]] break;
 
         batch.compute_argmax_only = (params.temperature <= 1e-5f);
@@ -503,7 +510,7 @@ Result<std::vector<GenerationResult>> InferenceEngine::generate_batch(
             batch_prefill_ms += step_ms;
         }
         for (auto& done : finished) {
-            size_t out_i = id_to_idx[done.request.request_id];
+            const size_t out_i = static_cast<size_t>(done.request.request_id - base_req_id);
             results[out_i].request_id = done.request.request_id;
             results[out_i].token_ids = std::move(done.generated_tokens);
             results[out_i].text = tokenizer_.decode(results[out_i].token_ids);

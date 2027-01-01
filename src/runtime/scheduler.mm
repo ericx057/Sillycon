@@ -63,7 +63,8 @@ bool ContinuousBatchScheduler::has_work() const {
     return !waiting_.empty() || !active_.empty();
 }
 
-VarlenBatchInput ContinuousBatchScheduler::build_next_step_batch(
+void ContinuousBatchScheduler::build_next_step_batch_into(
+    VarlenBatchInput& batch,
     std::vector<size_t>& out_active_indices,
     std::vector<bool>& out_emits_token,
     PagedKVCache& kv_cache,
@@ -71,7 +72,13 @@ VarlenBatchInput ContinuousBatchScheduler::build_next_step_batch(
     out_active_indices.clear();
     out_emits_token.clear();
 
-    VarlenBatchInput batch;
+    batch.token_ids.clear();
+    batch.token_seq_local_id.clear();
+    batch.token_positions.clear();
+    batch.seq_ids.clear();
+    batch.seq_kv_lens.clear();
+    batch.logit_token_indices.clear();
+    batch.compute_argmax_only = false;
     uint32_t prefill_budget = cfg_.max_prefill_tokens_per_step;
     bool all_decode = true;
 
@@ -124,6 +131,19 @@ VarlenBatchInput ContinuousBatchScheduler::build_next_step_batch(
     }
 
     batch.all_single_token_decode = all_decode && (batch.token_ids.size() == batch.seq_ids.size());
+}
+
+VarlenBatchInput ContinuousBatchScheduler::build_next_step_batch(
+    std::vector<size_t>& out_active_indices,
+    std::vector<bool>& out_emits_token,
+    PagedKVCache& kv_cache,
+    uint64_t epoch) {
+    VarlenBatchInput batch;
+    const size_t est_seqs = active_.size();
+    batch.seq_ids.reserve(est_seqs);
+    batch.seq_kv_lens.reserve(est_seqs);
+    batch.logit_token_indices.reserve(est_seqs);
+    build_next_step_batch_into(batch, out_active_indices, out_emits_token, kv_cache, epoch);
     return batch;
 }
 

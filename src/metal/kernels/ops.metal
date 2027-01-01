@@ -201,6 +201,16 @@ inline void head_norm_one(constant HeadNormDesc& d, uint head, uint tok, uint ti
     if (tid == 0) cache_scale[head] = half(s);
 }
 
+inline uint find_head_norm_desc(constant HeadNormArgs& a, uint tg) {
+    uint lo = 0, hi = a.n_desc;
+    while (lo + 1 < hi) {
+        const uint mid = (lo + hi) >> 1;
+        if (tg >= a.d[mid].head0) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
 kernel void k_head_norm(constant HeadNormArgs& a [[buffer(0)]],
                         uint2 tg2 [[threadgroup_position_in_grid]],
                         uint tid [[thread_index_in_threadgroup]],
@@ -208,8 +218,7 @@ kernel void k_head_norm(constant HeadNormArgs& a [[buffer(0)]],
     threadgroup float scratch[32];
     threadgroup float rot[KV_MAX_HEAD_DIM];
     const uint tg = tg2.x;
-    uint di = 0;
-    while (di + 1 < a.n_desc && tg >= a.d[di + 1].head0) ++di;
+    const uint di = find_head_norm_desc(a, tg);
     constant HeadNormDesc& d = a.d[di];
     const uint per = max(a.tok_per_tg, 1u);
     const uint t0 = tg2.y * per;
@@ -249,6 +258,7 @@ kernel void k_short_conv(constant ConvArgs& a [[buffer(0)]],
     if (c >= d.channels) return;
     const uint L = d.len, n_tok = max(1u, a.n_tok);
     const uint taps_stride = d.channels / d.head_dim * L;
+    const uint taps_head_off = (c / d.head_dim) * L;
     device float* st = d.state + ulong(c) * (L - 1);
     float win[CONV_MAX_LEN], w[CONV_MAX_LEN];
     for (uint i = 0; i + 1 < L; ++i) win[i] = st[i];
@@ -260,7 +270,7 @@ kernel void k_short_conv(constant ConvArgs& a [[buffer(0)]],
         float acc = 0.0f;
         for (uint i = 0; i < L; ++i) acc += win[i] * w[i];
         if (d.taps) {
-            device const float* tp = d.taps + ulong(t) * taps_stride + (c / d.head_dim) * L;
+            device const float* tp = d.taps + ulong(t) * taps_stride + taps_head_off;
             for (uint lag = 0; lag < L; ++lag) acc += win[L - 1 - lag] * tp[lag];
         }
         const float v = (cur + acc) * d.out_scale;
@@ -333,10 +343,12 @@ kernel void k_state_mix(constant MixArgs& a [[buffer(0)]],
         if (lane == 0) red[sg][b] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < NV) {
-        float v = 0.0f;
-        for (uint k = 0; k < (nt + 31) / 32; ++k) v += red[k][tid];
-        tot[tid] = v;
+    const uint n_sg = (nt + 31u) >> 5;
+    for (uint b = sg; b < NV; b += n_sg) {
+        float w = 0.0f;
+        for (uint k = lane; k < n_sg; k += 32u) w += red[k][b];
+        const float v = simd_sum(w);
+        if (lane == 0u) tot[b] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float raw_scale = rsqrt(tot[MIX_MAX_STATES] / float(a.n) + a.eps);
@@ -418,7 +430,38 @@ kernel void k_router(constant RouterArgs& a [[buffer(0)]],
             p = live ? 1.0f / (1.0f + exp2(-logit * 1.4426950408889634f)) : 0.0f;
         }
         float my_sel = live ? p + (a.sel_bias ? a.sel_bias[tid] : 0.0f) : -INFINITY;
-        float chosen[64];
+        // O(log^2 32) = 15-op in-register Bitonic Sort for full 32-lane warp when k >= 3.
+        if (nt == 32u && a.k >= 3u && a.k <= 32u) {
+            float bk = my_sel;
+            float bp = p;
+            uint bi = tid;
+            #pragma unroll
+            for (uint sz = 2u; sz <= 32u; sz <<= 1) {
+                const bool block_asc = (tid & sz) != 0u;
+                #pragma unroll
+                for (uint j = sz >> 1; j > 0u; j >>= 1) {
+                    const float ok = simd_shuffle_xor(bk, ushort(j));
+                    const float op = simd_shuffle_xor(bp, ushort(j));
+                    const uint oi = simd_shuffle_xor(bi, ushort(j));
+                    const bool want_better = (block_asc == ((tid & j) != 0u));
+                    const bool other_better = (ok > bk) || (ok == bk && oi < bi);
+                    if (other_better == want_better) {
+                        bk = ok;
+                        bp = op;
+                        bi = oi;
+                    }
+                }
+            }
+            const float sum = simd_sum(tid < a.k ? bp : 0.0f);
+            const float div = a.normalize ? sum + a.norm_eps : 1.0f;
+            if (tid < a.k) {
+                ids[tid] = int(bi);
+                weights[tid] = bp / div * a.scale;
+            }
+            return;
+        }
+        float my_chosen_p = 0.0f;
+        uint my_chosen_id = 0u;
         for (uint k = 0; k < a.k; ++k) {
             float v = my_sel;
             uint idx = tid;
@@ -433,16 +476,16 @@ kernel void k_router(constant RouterArgs& a [[buffer(0)]],
             const uint win = simd_broadcast_first(idx);
             const float win_p = simd_shuffle(p, ushort(win));
             if (tid == win) my_sel = -INFINITY;
-            if (tid == 0) {
-                ids[k] = int(win);
-                chosen[k] = win_p;
+            if (tid == k) {
+                my_chosen_id = win;
+                my_chosen_p = win_p;
             }
         }
-        if (tid == 0) {
-            float sum = 0.0f;
-            for (uint k = 0; k < a.k; ++k) sum += chosen[k];
-            const float div = a.normalize ? sum + a.norm_eps : 1.0f;
-            for (uint k = 0; k < a.k; ++k) weights[k] = chosen[k] / div * a.scale;
+        const float sum = simd_sum(tid < a.k ? my_chosen_p : 0.0f);
+        const float div = a.normalize ? sum + a.norm_eps : 1.0f;
+        if (tid < a.k) {
+            ids[tid] = int(my_chosen_id);
+            weights[tid] = my_chosen_p / div * a.scale;
         }
         return;
     }
@@ -454,15 +497,18 @@ kernel void k_router(constant RouterArgs& a [[buffer(0)]],
     threadgroup float scratch[32];
     threadgroup uint win_idx;
 
+    const uint n_sg = (nt + 31u) >> 5;
+    const uint lane = tid & 31u;
     const bool live = tid < a.n_expert;
     const float logit = live ? logits[tid] : -INFINITY;
     float p;
     if (a.mode == GATE_SOFTMAX) {
         float mx = simd_max(logit);
-        if (tid % 32 == 0) red_v[tid / 32] = mx;
+        if (lane == 0u) red_v[tid >> 5] = mx;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        mx = red_v[0];
-        for (uint i = 1; i < nt / 32; ++i) mx = max(mx, red_v[i]);
+        float wmx = -INFINITY;
+        for (uint i = lane; i < n_sg; i += 32u) wmx = max(wmx, red_v[i]);
+        mx = simd_max(wmx);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float e = live ? exp2((logit - mx) * 1.4426950408889634f) : 0.0f;
         p = e / tg_sum(e, scratch, tid, nt);
@@ -485,32 +531,41 @@ kernel void k_router(constant RouterArgs& a [[buffer(0)]],
                 idx = oi;
             }
         }
-        if (tid % 32 == 0) {
-            red_v[tid / 32] = v;
-            red_p[tid / 32] = pv;
-            red_i[tid / 32] = idx;
+        if (lane == 0u) {
+            red_v[tid >> 5] = v;
+            red_p[tid >> 5] = pv;
+            red_i[tid >> 5] = idx;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            for (uint s = 1; s < nt / 32; ++s) {
-                if (red_v[s] > v || (red_v[s] == v && red_i[s] < idx)) {
-                    v = red_v[s];
-                    pv = red_p[s];
-                    idx = red_i[s];
+        if (tid < 32u) {
+            v = (tid < n_sg) ? red_v[tid] : -INFINITY;
+            pv = (tid < n_sg) ? red_p[tid] : 0.0f;
+            idx = (tid < n_sg) ? red_i[tid] : 0xFFFFFFFFu;
+            for (uint off = 16u; off > 0u; off >>= 1) {
+                const float ov = simd_shuffle_down(v, off);
+                const float op = simd_shuffle_down(pv, off);
+                const uint oi = simd_shuffle_down(idx, off);
+                if (ov > v || (ov == v && oi < idx)) {
+                    v = ov;
+                    pv = op;
+                    idx = oi;
                 }
             }
-            ids[k] = int(idx);
-            chosen[k] = pv;
-            win_idx = idx;
+            if (tid == 0u) {
+                ids[k] = int(idx);
+                chosen[k] = pv;
+                win_idx = idx;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == win_idx) my_sel = -INFINITY;
     }
-    if (tid == 0) {
-        float sum = 0.0f;
-        for (uint k = 0; k < a.k; ++k) sum += chosen[k];
+    if (tid < 32u) {
+        float sum_part = 0.0f;
+        for (uint k = tid; k < a.k; k += 32u) sum_part += chosen[k];
+        const float sum = simd_sum(sum_part);
         const float div = a.normalize ? sum + a.norm_eps : 1.0f;
-        for (uint k = 0; k < a.k; ++k) weights[k] = chosen[k] / div * a.scale;
+        for (uint k = tid; k < a.k; k += 32u) weights[k] = chosen[k] / div * a.scale;
     }
 }
 
@@ -742,19 +797,24 @@ kernel void k_argmax(constant ArgmaxArgs& a [[buffer(0)]],
             idx = oi;
         }
     }
-    if (tid % 32 == 0) {
-        bv[tid / 32] = v;
-        bi[tid / 32] = idx;
+    if ((tid & 31u) == 0u) {
+        bv[tid >> 5] = v;
+        bi[tid >> 5] = idx;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        for (uint s = 1; s < nt / 32; ++s) {
-            if (bv[s] > v || (bv[s] == v && bi[s] < idx)) {
-                v = bv[s];
-                idx = bi[s];
+    if (tid < 32u) {
+        const uint n_sg = (nt + 31u) >> 5;
+        v = (tid < n_sg) ? bv[tid] : -INFINITY;
+        idx = (tid < n_sg) ? bi[tid] : 0xFFFFFFFFu;
+        for (uint off = 16u; off > 0u; off >>= 1) {
+            const float ov = simd_shuffle_down(v, off);
+            const uint oi = simd_shuffle_down(idx, off);
+            if (ov > v || (ov == v && oi < idx)) {
+                v = ov;
+                idx = oi;
             }
         }
-        a.out[0] = int(idx);
+        if (tid == 0u) a.out[0] = int(idx);
     }
 }
 

@@ -84,6 +84,11 @@ public:
                                            std::vector<bool>& out_emits_token,
                                            PagedKVCache& kv_cache,
                                            uint64_t epoch);
+    void build_next_step_batch_into(VarlenBatchInput& batch,
+                                    std::vector<size_t>& out_active_indices,
+                                    std::vector<bool>& out_emits_token,
+                                    PagedKVCache& kv_cache,
+                                    uint64_t epoch);
 
     std::vector<ActiveSequence> collect_finished(PagedKVCache& kv_cache, uint64_t retire_fence);
     std::vector<ActiveSequence>& active_sequences() { return active_; }

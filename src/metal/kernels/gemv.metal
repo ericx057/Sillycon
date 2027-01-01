@@ -63,14 +63,23 @@ inline float sum_half4(half4 v) {
     return float((v.x + v.y) + (v.z + v.w));
 }
 
+inline uint find_gemv_desc(constant GemvArgs& a, uint tg) {
+    uint lo = 0, hi = a.n_desc;
+    while (lo + 1 < hi) {
+        const uint mid = (lo + hi) >> 1;
+        if (tg >= a.d[mid].tile0) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
 kernel void k_gemv(constant GemvArgs& a [[buffer(0)]],
                    uint tg [[threadgroup_position_in_grid]],
                    uint sg [[simdgroup_index_in_threadgroup]],
                    uint lane [[thread_index_in_simdgroup]],
                    uint nt [[threads_per_threadgroup]]) {
     threadgroup float partial[GEMV_SG][GEMV_MAX_R];
-    uint di = 0;
-    while (di + 1 < a.n_desc && tg >= a.d[di + 1].tile0) ++di;
+    const uint di = find_gemv_desc(a, tg);
     constant GemvDesc& d = a.d[di];
     const bool glu = d.w_up != nullptr;
     const uint R = glu ? FC_ROWS / 2 : FC_ROWS;
@@ -204,8 +213,7 @@ kernel void k_gemv_dedup(constant GemvArgs& a [[buffer(0)]],
                          uint sg [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]],
                          uint nt [[threads_per_threadgroup]]) {
-    uint di = 0;
-    while (di + 1 < a.n_desc && tg >= a.d[di + 1].tile0) ++di;
+    const uint di = find_gemv_desc(a, tg);
     constant GemvDesc& d = a.d[di];
     const bool glu = d.w_up != nullptr;
     const uint R = glu ? FC_ROWS / 2 : FC_ROWS;
@@ -217,14 +225,31 @@ kernel void k_gemv_dedup(constant GemvArgs& a [[buffer(0)]],
     const uint mat = local / tiles_per_mat;
     const uint li = tid % lpr;
     const uint row0 = (local % tiles_per_mat) * rows_per_tile + (tid / lpr) * R;
-    if (row0 >= d.rows) return;
-    const uint n_rows = min(R, d.rows - row0);
 
     const uint w_index = uint(d.ids[mat]);
     const uint dedup_k = d.bias_stride & 0xFFu;
     const bool dedup_xpm = ((d.bias_stride >> 8) & 1u) != 0u;
     int partner = -1;
-    if (mat >= dedup_k) {
+    // Uniform warp-parallel partner search (O(ceil(K/32)) via simd_any / simd_min) before row0 early return.
+    if (nt >= 32u) {
+        if (mat >= dedup_k) {
+            for (uint base = 0; base < dedup_k; base += 32u) {
+                const uint j = base + lane;
+                const bool hit = (j < dedup_k) && (uint(d.ids[j]) == w_index);
+                if (simd_any(hit)) return;
+            }
+        } else {
+            for (uint base = 0; base < dedup_k; base += 32u) {
+                const uint j = dedup_k + base + lane;
+                const bool hit = (base + lane < dedup_k) && (uint(d.ids[j]) == w_index);
+                const uint first_j = simd_min(hit ? j : 0xFFFFFFFFu);
+                if (first_j != 0xFFFFFFFFu) {
+                    partner = int(first_j);
+                    break;
+                }
+            }
+        }
+    } else if (mat >= dedup_k) {
         for (uint j = 0; j < dedup_k; ++j) {
             if (uint(d.ids[j]) == w_index) return;
         }
@@ -233,6 +258,8 @@ kernel void k_gemv_dedup(constant GemvArgs& a [[buffer(0)]],
             if (uint(d.ids[j]) == w_index) { partner = int(j); break; }
         }
     }
+    if (row0 >= d.rows) return;
+    const uint n_rows = min(R, d.rows - row0);
 
     const ulong rb = row_bytes(FC_WTYPE, d.cols);
     device const uchar* w = d.w + ulong(w_index) * d.mat_stride + ulong(row0) * rb;
@@ -446,8 +473,7 @@ kernel void k_gemv2(constant GemvArgs& a [[buffer(0)]],
                     uint nt [[threads_per_threadgroup]]) {
     threadgroup float partial0[GEMV_SG][4];
     threadgroup float partial1[GEMV_SG][4];
-    uint di = 0;
-    while (di + 1 < a.n_desc && tg >= a.d[di + 1].tile0) ++di;
+    const uint di = find_gemv_desc(a, tg);
     constant GemvDesc& d = a.d[di];
     const uint R = max(1u, FC_ROWS / 2);
     const uint lpr = d.lanes_per_row;
@@ -595,8 +621,7 @@ kernel void k_gemv3(constant GemvArgs& a [[buffer(0)]],
     threadgroup float partial0[GEMV_SG][GEMV_MAX_R];
     threadgroup float partial1[GEMV_SG][GEMV_MAX_R];
     threadgroup float partial2[GEMV_SG][GEMV_MAX_R];
-    uint di = 0;
-    while (di + 1 < a.n_desc && tg >= a.d[di + 1].tile0) ++di;
+    const uint di = find_gemv_desc(a, tg);
     constant GemvDesc& d = a.d[di];
     const uint R = max(1u, FC_ROWS / 2);
     const uint lpr = d.lanes_per_row;

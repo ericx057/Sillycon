@@ -254,13 +254,17 @@ void DiskPrefixCache::enforce_budget() const {
     }
 
     if (total <= max_bytes_) return;
-    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.mtime < b.mtime; });
-    for (const auto& e : entries) {
-        if (total <= max_bytes_) break;
+    // O(F + k log F) min-heap eviction instead of O(F log F) full sort.
+    auto newer_first = [](const Entry& a, const Entry& b) { return a.mtime > b.mtime; };
+    std::make_heap(entries.begin(), entries.end(), newer_first);
+    while (!entries.empty() && total > max_bytes_) {
+        std::pop_heap(entries.begin(), entries.end(), newer_first);
+        const Entry& e = entries.back();
         std::error_code rm_ec;
         if (fs::remove(e.path, rm_ec) && !rm_ec) {
             total = total > e.size ? (total - e.size) : 0;
         }
+        entries.pop_back();
     }
 }
 

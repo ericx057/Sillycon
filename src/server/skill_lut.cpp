@@ -17,13 +17,14 @@
 #include "sillycon/server/skill_lut.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <type_traits>
-#include <unordered_map>
 
 namespace sillycon {
 
@@ -37,6 +38,16 @@ constexpr size_t kMinFindLimit = 1;
 constexpr size_t kMaxFindLimit = 20;
 constexpr uint32_t kFormatVersion = 1;
 constexpr char kMagic[4] = {'S', 'L', 'U', 'T'};
+
+constexpr std::array<uint8_t, 256> make_lower_lut() {
+    std::array<uint8_t, 256> t{};
+    for (size_t i = 0; i < 256; ++i) {
+        t[i] = (i >= 'A' && i <= 'Z') ? static_cast<uint8_t>(i - 'A' + 'a') : static_cast<uint8_t>(i);
+    }
+    return t;
+}
+
+constexpr auto kLowerLut = make_lower_lut();
 
 struct SerializedHeader {
     char magic[4];
@@ -58,15 +69,57 @@ uint64_t fnv1a_64(std::string_view data) noexcept {
     return hash == 0 ? 1ULL : hash;
 }
 
+inline uint32_t pack_trigram(uint8_t a, uint8_t b, uint8_t c) noexcept {
+    return (1u << 24) | (uint32_t(a) << 16) | (uint32_t(b) << 8) | uint32_t(c);
+}
+
+inline uint32_t hash_trigram(uint32_t key) noexcept {
+    uint32_t x = key;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+
 bool is_ascii_space(char c) noexcept {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
 }
 
-char to_ascii_lower(char c) noexcept {
-    if (c >= 'A' && c <= 'Z') {
-        return static_cast<char>(c - 'A' + 'a');
+// Zero-allocation ASCII case-insensitive equality against an already-lowercased needle.
+bool equals_icase_lower(std::string_view haystack, std::string_view lower_needle) noexcept {
+    if (haystack.size() != lower_needle.size()) return false;
+    const size_t n = haystack.size();
+    const auto* h = reinterpret_cast<const uint8_t*>(haystack.data());
+    const auto* nd = reinterpret_cast<const uint8_t*>(lower_needle.data());
+    for (size_t i = 0; i < n; ++i) {
+        if (kLowerLut[h[i]] != nd[i]) return false;
     }
-    return c;
+    return true;
+}
+
+// Zero-allocation ASCII case-insensitive substring search against an already-lowercased needle.
+bool contains_icase_lower(std::string_view haystack, std::string_view lower_needle) noexcept {
+    const size_t m = lower_needle.size();
+    if (m == 0) return true;
+    if (m > haystack.size()) return false;
+    const auto* h = reinterpret_cast<const uint8_t*>(haystack.data());
+    const auto* nd = reinterpret_cast<const uint8_t*>(lower_needle.data());
+    const uint8_t first = nd[0];
+    const uint8_t last = nd[m - 1];
+    const size_t limit = haystack.size() - m;
+    for (size_t i = 0; i <= limit; ++i) {
+        if (kLowerLut[h[i]] != first || kLowerLut[h[i + m - 1]] != last) continue;
+        bool ok = true;
+        for (size_t j = 1; j + 1 < m; ++j) {
+            if (kLowerLut[h[i + j]] != nd[j]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
 }
 
 std::string_view trim_view(std::string_view sv) noexcept {
@@ -83,29 +136,11 @@ std::string_view trim_view(std::string_view sv) noexcept {
 
 std::string to_lower_ascii(std::string_view sv) {
     std::string out;
-    out.reserve(sv.size());
-    for (char c : sv) {
-        out.push_back(to_ascii_lower(c));
+    out.resize(sv.size());
+    for (size_t i = 0; i < sv.size(); ++i) {
+        out[i] = static_cast<char>(kLowerLut[static_cast<unsigned char>(sv[i])]);
     }
     return out;
-}
-
-std::vector<std::string_view> split_whitespace(std::string_view sv) {
-    std::vector<std::string_view> terms;
-    size_t i = 0;
-    while (i < sv.size()) {
-        while (i < sv.size() && is_ascii_space(sv[i])) {
-            ++i;
-        }
-        size_t start = i;
-        while (i < sv.size() && !is_ascii_space(sv[i])) {
-            ++i;
-        }
-        if (i > start) {
-            terms.push_back(sv.substr(start, i - start));
-        }
-    }
-    return terms;
 }
 
 size_t count_leading_spaces(std::string_view line) noexcept {
@@ -389,25 +424,50 @@ SkillLut SkillLut::build(const std::vector<SkillInput>& inputs) {
         return lut;
     }
 
-    std::unordered_map<std::string_view, size_t> last_index;
-    last_index.reserve(inputs.size());
+    // Single-hash flat open-addressed deduplication (last-writer-wins, zero std::unordered_map nodes).
+    size_t dedup_slots = kMinTableSlots;
+    while (dedup_slots < inputs.size() * 2) dedup_slots <<= 1;
+    struct DedupSlot {
+        uint64_t hash = 0;
+        uint32_t last_idx = 0;
+    };
+    std::vector<DedupSlot> dedup(dedup_slots);
+    std::vector<uint64_t> hashes(inputs.size());
+    const size_t dmask = dedup_slots - 1;
+    size_t unique_count = 0;
     for (size_t i = 0; i < inputs.size(); ++i) {
-        last_index[inputs[i].name] = i;
+        const uint64_t h = fnv1a_64(inputs[i].name);
+        hashes[i] = h;
+        size_t s = static_cast<size_t>(h) & dmask;
+        while (dedup[s].hash != 0) {
+            if (dedup[s].hash == h && inputs[dedup[s].last_idx].name == inputs[i].name) {
+                dedup[s].last_idx = static_cast<uint32_t>(i);
+                goto next_input;
+            }
+            s = (s + 1) & dmask;
+        }
+        dedup[s] = DedupSlot{h, static_cast<uint32_t>(i)};
+        ++unique_count;
+    next_input:;
+    }
+
+    std::vector<uint8_t> is_winner(inputs.size(), 0);
+    for (const auto& ds : dedup) {
+        if (ds.hash != 0) is_winner[ds.last_idx] = 1;
     }
 
     std::vector<size_t> winners;
-    winners.reserve(last_index.size());
+    winners.reserve(unique_count);
     size_t total_arena_bytes = 0;
     for (size_t i = 0; i < inputs.size(); ++i) {
-        if (last_index[inputs[i].name] == i) {
-            const size_t entry_bytes =
-                inputs[i].name.size() + inputs[i].description.size() + inputs[i].path.size();
-            if (total_arena_bytes + entry_bytes > std::numeric_limits<uint32_t>::max()) {
-                break;
-            }
-            total_arena_bytes += entry_bytes;
-            winners.push_back(i);
+        if (!is_winner[i]) continue;
+        const size_t entry_bytes =
+            inputs[i].name.size() + inputs[i].description.size() + inputs[i].path.size();
+        if (total_arena_bytes + entry_bytes > std::numeric_limits<uint32_t>::max()) {
+            break;
         }
+        total_arena_bytes += entry_bytes;
+        winners.push_back(i);
     }
 
     if (winners.empty()) {
@@ -415,24 +475,25 @@ SkillLut SkillLut::build(const std::vector<SkillInput>& inputs) {
     }
 
     lut.records_.reserve(winners.size());
-    lut.arena_.reserve(total_arena_bytes);
+    lut.arena_.resize(total_arena_bytes);
+    size_t arena_cursor = 0;
 
-    auto append_bytes = [&](const std::string& str, uint32_t& out_off, uint32_t& out_len) {
-        out_off = static_cast<uint32_t>(lut.arena_.size());
+    auto write_bytes = [&](const std::string& str, uint32_t& out_off, uint32_t& out_len) {
+        out_off = static_cast<uint32_t>(arena_cursor);
         out_len = static_cast<uint32_t>(str.size());
         if (!str.empty()) {
-            const auto* ptr = reinterpret_cast<const uint8_t*>(str.data());
-            lut.arena_.insert(lut.arena_.end(), ptr, ptr + str.size());
+            std::memcpy(lut.arena_.data() + arena_cursor, str.data(), str.size());
+            arena_cursor += str.size();
         }
     };
 
     for (size_t idx : winners) {
         const SkillInput& input = inputs[idx];
         Record rec;
-        append_bytes(input.name, rec.name_off, rec.name_len);
-        append_bytes(input.description, rec.desc_off, rec.desc_len);
-        append_bytes(input.path, rec.path_off, rec.path_len);
-        rec.name_hash = fnv1a_64(input.name);
+        write_bytes(input.name, rec.name_off, rec.name_len);
+        write_bytes(input.description, rec.desc_off, rec.desc_len);
+        write_bytes(input.path, rec.path_off, rec.path_len);
+        rec.name_hash = hashes[idx];
         lut.records_.push_back(rec);
     }
 
@@ -452,6 +513,7 @@ SkillLut SkillLut::build(const std::vector<SkillInput>& inputs) {
         lut.table_[slot_idx] = Slot{hash, static_cast<uint32_t>(rec_idx), 0};
     }
 
+    lut.rebuild_trigram_index();
     return lut;
 }
 
@@ -536,6 +598,84 @@ std::optional<SkillView> SkillLut::lookup(std::string_view name) const noexcept 
     return std::nullopt;
 }
 
+void SkillLut::rebuild_trigram_index() {
+    trigram_table_.clear();
+    trigram_postings_.clear();
+    trigram_valid_ = false;
+    if (records_.size() < 16) return;
+
+    // Collect (trigram_key, rec_idx) pairs across all names & descriptions.
+    std::vector<uint64_t> pairs;
+    size_t est = 0;
+    for (const Record& r : records_) {
+        if (r.name_len >= 3) est += r.name_len - 2;
+        if (r.desc_len >= 3) est += r.desc_len - 2;
+    }
+    pairs.reserve(est);
+
+    auto emit_field = [&](uint32_t off, uint32_t len, uint32_t rec_idx) {
+        if (len < 3) return;
+        const uint8_t* p = arena_.data() + off;
+        for (uint32_t j = 0; j + 2 < len; ++j) {
+            const uint32_t key = pack_trigram(kLowerLut[p[j]], kLowerLut[p[j + 1]], kLowerLut[p[j + 2]]);
+            pairs.push_back((uint64_t(key) << 32) | uint64_t(rec_idx));
+        }
+    };
+    for (uint32_t i = 0; i < static_cast<uint32_t>(records_.size()); ++i) {
+        emit_field(records_[i].name_off, records_[i].name_len, i);
+        emit_field(records_[i].desc_off, records_[i].desc_len, i);
+    }
+    if (pairs.empty()) {
+        trigram_valid_ = true;
+        return;
+    }
+
+    std::sort(pairs.begin(), pairs.end());
+    pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+
+    // Count unique trigrams and build CSR postings + flat open-addressed lookup table.
+    size_t unique_tris = 1;
+    uint32_t prev_key = static_cast<uint32_t>(pairs[0] >> 32);
+    for (size_t i = 1; i < pairs.size(); ++i) {
+        const uint32_t k = static_cast<uint32_t>(pairs[i] >> 32);
+        if (k != prev_key) {
+            ++unique_tris;
+            prev_key = k;
+        }
+    }
+
+    const size_t t_slots = std::bit_ceil(std::max<size_t>(16, unique_tris * 2));
+    trigram_table_.assign(t_slots, TrigramSlot{});
+    trigram_postings_.resize(pairs.size());
+    const size_t tmask = t_slots - 1;
+
+    size_t i = 0;
+    while (i < pairs.size()) {
+        const uint32_t key = static_cast<uint32_t>(pairs[i] >> 32);
+        const uint32_t start = static_cast<uint32_t>(i);
+        while (i < pairs.size() && static_cast<uint32_t>(pairs[i] >> 32) == key) {
+            trigram_postings_[i] = static_cast<uint32_t>(pairs[i] & 0xFFFFFFFFu);
+            ++i;
+        }
+        const uint32_t len = static_cast<uint32_t>(i) - start;
+        size_t s = static_cast<size_t>(hash_trigram(key)) & tmask;
+        while (trigram_table_[s].key != 0) s = (s + 1) & tmask;
+        trigram_table_[s] = TrigramSlot{key, start, len};
+    }
+    trigram_valid_ = true;
+}
+
+const SkillLut::TrigramSlot* SkillLut::lookup_trigram(uint32_t key) const noexcept {
+    if (trigram_table_.empty()) return nullptr;
+    const size_t mask = trigram_table_.size() - 1;
+    size_t s = static_cast<size_t>(hash_trigram(key)) & mask;
+    while (trigram_table_[s].key != 0) {
+        if (trigram_table_[s].key == key) return &trigram_table_[s];
+        s = (s + 1) & mask;
+    }
+    return nullptr;
+}
+
 void SkillLut::rehash(size_t new_slot_count) {
     size_t num_slots = kMinTableSlots;
     while (num_slots < new_slot_count || num_slots < records_.size() * 2) {
@@ -565,18 +705,19 @@ void SkillLut::compact() {
     if (records_.empty()) {
         arena_.clear();
         dead_arena_bytes_ = 0;
+        trigram_table_.clear();
+        trigram_postings_.clear();
+        trigram_valid_ = false;
         return;
     }
-    size_t live_bytes = 0;
-    for (const Record& rec : records_) {
-        live_bytes += static_cast<size_t>(rec.name_len) + rec.desc_len + rec.path_len;
-    }
-    std::vector<uint8_t> fresh;
-    fresh.reserve(live_bytes);
+    const size_t live_bytes = arena_.size() >= dead_arena_bytes_ ? (arena_.size() - dead_arena_bytes_) : arena_.size();
+    std::vector<uint8_t> fresh(live_bytes);
+    size_t cursor = 0;
     auto copy_slice = [&](uint32_t& off, uint32_t len) {
-        const uint32_t new_off = static_cast<uint32_t>(fresh.size());
+        const uint32_t new_off = static_cast<uint32_t>(cursor);
         if (len > 0) {
-            fresh.insert(fresh.end(), arena_.data() + off, arena_.data() + off + len);
+            std::memcpy(fresh.data() + cursor, arena_.data() + off, len);
+            cursor += len;
         }
         off = new_off;
     };
@@ -585,8 +726,10 @@ void SkillLut::compact() {
         copy_slice(rec.desc_off, rec.desc_len);
         copy_slice(rec.path_off, rec.path_len);
     }
+    fresh.resize(cursor);
     arena_ = std::move(fresh);
     dead_arena_bytes_ = 0;
+    rebuild_trigram_index();
 }
 
 void SkillLut::maybe_compact() {
@@ -614,27 +757,33 @@ bool SkillLut::upsert(const SkillInput& input) {
         out_off = static_cast<uint32_t>(arena_.size());
         out_len = static_cast<uint32_t>(str.size());
         if (!str.empty()) {
-            const auto* ptr = reinterpret_cast<const uint8_t*>(str.data());
-            arena_.insert(arena_.end(), ptr, ptr + str.size());
+            const size_t prev = arena_.size();
+            arena_.resize(prev + str.size());
+            std::memcpy(arena_.data() + prev, str.data(), str.size());
         }
     };
 
     const uint64_t hash = fnv1a_64(input.name);
+    size_t empty_slot = std::numeric_limits<size_t>::max();
     if (!table_.empty()) {
         const size_t mask = table_.size() - 1;
         size_t idx = static_cast<size_t>(hash) & mask;
         for (size_t probe = 0; probe < table_.size(); ++probe) {
             const Slot& slot = table_[idx];
-            if (slot.hash == 0) break;
+            if (slot.hash == 0) {
+                empty_slot = idx;
+                break;
+            }
             if (slot.hash == hash) {
                 Record& rec = records_[slot.record_idx];
                 const std::string_view rec_name(
                     reinterpret_cast<const char*>(arena_.data() + rec.name_off), rec.name_len);
                 if (rec_name == input.name) {
-                    dead_arena_bytes_ += static_cast<size_t>(rec.name_len) + rec.desc_len + rec.path_len;
-                    append_bytes(input.name, rec.name_off, rec.name_len);
+                    // Reuse existing name bytes in arena; only append updated description & path.
+                    dead_arena_bytes_ += static_cast<size_t>(rec.desc_len) + rec.path_len;
                     append_bytes(input.description, rec.desc_off, rec.desc_len);
                     append_bytes(input.path, rec.path_off, rec.path_len);
+                    trigram_valid_ = false;
                     maybe_compact();
                     return false;
                 }
@@ -643,11 +792,14 @@ bool SkillLut::upsert(const SkillInput& input) {
         }
     }
 
+    bool rehashed = false;
     if (table_.empty() || (records_.size() + 1) * 2 > table_.size()) {
         rehash(table_.empty() ? kMinTableSlots : table_.size() * 2);
+        rehashed = true;
     }
 
     Record rec;
+    arena_.reserve(arena_.size() + entry_bytes);
     append_bytes(input.name, rec.name_off, rec.name_len);
     append_bytes(input.description, rec.desc_off, rec.desc_len);
     append_bytes(input.path, rec.path_off, rec.path_len);
@@ -656,12 +808,17 @@ bool SkillLut::upsert(const SkillInput& input) {
     const uint32_t rec_idx = static_cast<uint32_t>(records_.size());
     records_.push_back(rec);
 
-    const size_t mask = table_.size() - 1;
-    size_t idx = static_cast<size_t>(hash) & mask;
-    while (table_[idx].hash != 0) {
-        idx = (idx + 1) & mask;
+    if (!rehashed && empty_slot != std::numeric_limits<size_t>::max()) {
+        table_[empty_slot] = Slot{hash, rec_idx, 0};
+    } else {
+        const size_t mask = table_.size() - 1;
+        size_t idx = static_cast<size_t>(hash) & mask;
+        while (table_[idx].hash != 0) {
+            idx = (idx + 1) & mask;
+        }
+        table_[idx] = Slot{hash, rec_idx, 0};
     }
-    table_[idx] = Slot{hash, rec_idx, 0};
+    trigram_valid_ = false;
     return true;
 }
 
@@ -721,6 +878,7 @@ bool SkillLut::erase(std::string_view name) {
         }
     }
     records_.pop_back();
+    trigram_valid_ = false;
 
     maybe_compact();
     if (table_.size() > kMinTableSlots && records_.size() * 8 < table_.size()) {
@@ -747,52 +905,124 @@ std::vector<SkillView> SkillLut::find(std::string_view query, size_t limit) cons
     }
 
     const std::string lower_query = to_lower_ascii(trimmed);
-    const std::vector<std::string_view> terms = split_whitespace(lower_query);
+    // Split terms on stack for typical queries (<= 16 terms) to avoid heap alloc.
+    std::string_view stack_terms[16];
+    std::vector<std::string_view> extra_terms;
+    size_t n_terms = 0;
+    {
+        size_t i = 0;
+        while (i < lower_query.size()) {
+            while (i < lower_query.size() && is_ascii_space(lower_query[i])) ++i;
+            const size_t start = i;
+            while (i < lower_query.size() && !is_ascii_space(lower_query[i])) ++i;
+            if (i > start) {
+                std::string_view tv(lower_query.data() + start, i - start);
+                if (n_terms < 16) stack_terms[n_terms++] = tv;
+                else {
+                    if (extra_terms.empty()) extra_terms.assign(stack_terms, stack_terms + 16);
+                    extra_terms.push_back(tv);
+                    ++n_terms;
+                }
+            }
+        }
+    }
+    const std::string_view* term_ptr = extra_terms.empty() ? stack_terms : extra_terms.data();
 
+    // Bounded stack top-K min-heap (K <= 20): O(M log K) time, zero heap allocations.
     struct ScoredRecord {
         int score;
         size_t idx;
     };
-    std::vector<ScoredRecord> scored;
-    scored.reserve(records_.size());
+    ScoredRecord top[kMaxFindLimit];
+    size_t top_size = 0;
 
-    for (size_t i = 0; i < records_.size(); ++i) {
+    auto is_better = [&](const ScoredRecord& a, const ScoredRecord& b) noexcept {
+        if (a.score != b.score) return a.score > b.score;
+        return view_for(records_[a.idx]).name < view_for(records_[b.idx]).name;
+    };
+    // Min-heap comparator: worst element at top[0] for O(1) threshold check and O(log K) replace.
+    auto worst_first = [&](const ScoredRecord& a, const ScoredRecord& b) noexcept {
+        return is_better(a, b);
+    };
+
+    auto score_and_push = [&](size_t i) {
         const SkillView view = view_for(records_[i]);
-        const std::string lower_name = to_lower_ascii(view.name);
-        const std::string lower_desc = to_lower_ascii(view.description);
-
         int score = 0;
-        if (lower_name == lower_query) {
-            score += 100;
+        if (equals_icase_lower(view.name, lower_query)) score += 100;
+        if (contains_icase_lower(view.name, lower_query)) score += 40;
+        for (size_t t = 0; t < n_terms; ++t) {
+            if (contains_icase_lower(view.name, term_ptr[t])) score += 15;
+            if (contains_icase_lower(view.description, term_ptr[t])) score += 5;
         }
-        if (lower_name.find(lower_query) != std::string::npos) {
-            score += 40;
+        if (score <= 0) return;
+        const ScoredRecord cand{score, i};
+        if (top_size < clamped_limit) {
+            top[top_size++] = cand;
+            std::push_heap(top, top + top_size, worst_first);
+        } else if (is_better(cand, top[0])) {
+            std::pop_heap(top, top + top_size, worst_first);
+            top[top_size - 1] = cand;
+            std::push_heap(top, top + top_size, worst_first);
         }
-        for (std::string_view term : terms) {
-            if (lower_name.find(term) != std::string::npos) {
-                score += 15;
-            }
-            if (lower_desc.find(term) != std::string::npos) {
-                score += 5;
-            }
+    };
+
+    // Sub-linear trigram inverted index path: provably exact superset when all terms have len >= 3.
+    bool can_use_trigram = trigram_valid_ && !trigram_table_.empty() && n_terms > 0;
+    for (size_t t = 0; can_use_trigram && t < n_terms; ++t) {
+        if (term_ptr[t].size() < 3) can_use_trigram = false;
+    }
+
+    if (can_use_trigram) {
+        const size_t n_words = (records_.size() + 63u) >> 6;
+        uint64_t stack_seen[64];
+        std::vector<uint64_t> heap_seen;
+        uint64_t* seen = stack_seen;
+        if (n_words <= 64) {
+            std::memset(stack_seen, 0, n_words * sizeof(uint64_t));
+        } else {
+            heap_seen.assign(n_words, 0ULL);
+            seen = heap_seen.data();
         }
 
-        if (score > 0) {
-            scored.push_back(ScoredRecord{score, i});
+        for (size_t t = 0; t < n_terms; ++t) {
+            const std::string_view term = term_ptr[t];
+            const auto* p = reinterpret_cast<const uint8_t*>(term.data());
+            const size_t m = term.size();
+            // Sample up to 3 trigrams (start, middle, end) and take the shortest posting list.
+            const size_t pos[3] = {0, (m - 3) / 2, m - 3};
+            const TrigramSlot* best_slot = nullptr;
+            bool empty_hit = false;
+            for (size_t k = 0; k < 3; ++k) {
+                if (k > 0 && pos[k] == pos[k - 1]) continue;
+                const uint32_t key = pack_trigram(p[pos[k]], p[pos[k] + 1], p[pos[k] + 2]);
+                const TrigramSlot* sl = lookup_trigram(key);
+                if (!sl) {
+                    empty_hit = true;
+                    break;
+                }
+                if (!best_slot || sl->post_len < best_slot->post_len) best_slot = sl;
+            }
+            if (empty_hit || !best_slot) continue;
+            const uint32_t* posts = trigram_postings_.data() + best_slot->post_off;
+            for (uint32_t j = 0; j < best_slot->post_len; ++j) {
+                const uint32_t idx = posts[j];
+                const uint64_t bit = 1ULL << (idx & 63u);
+                if ((seen[idx >> 6] & bit) == 0ULL) {
+                    seen[idx >> 6] |= bit;
+                    score_and_push(idx);
+                }
+            }
+        }
+    } else {
+        for (size_t i = 0; i < records_.size(); ++i) {
+            score_and_push(i);
         }
     }
 
-    std::sort(scored.begin(), scored.end(), [&](const ScoredRecord& a, const ScoredRecord& b) {
-        if (a.score != b.score) {
-            return a.score > b.score;
-        }
-        return view_for(records_[a.idx]).name < view_for(records_[b.idx]).name;
-    });
-
-    const size_t count = std::min(clamped_limit, scored.size());
-    results.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-        results.push_back(view_for(records_[scored[i].idx]));
+    std::sort_heap(top, top + top_size, worst_first);
+    results.reserve(top_size);
+    for (size_t i = 0; i < top_size; ++i) {
+        results.push_back(view_for(records_[top[i].idx]));
     }
     return results;
 }
@@ -942,6 +1172,7 @@ Result<SkillLut> SkillLut::deserialize(const std::vector<uint8_t>& blob) {
         }
     }
 
+    lut.rebuild_trigram_index();
     return lut;
 }
 

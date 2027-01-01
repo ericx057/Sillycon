@@ -37,30 +37,50 @@ uint64_t fnv1a_64(const std::string& data) {
     return hash;
 }
 
+uint64_t splitmix64_mix(uint64_t& h, uint64_t v) noexcept {
+    h ^= v + 0x9e3779b97f4a7c15ULL;
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+    h ^= (h >> 31);
+    return h;
+}
+
 }  // namespace
 
 uint64_t KernelSpec::fast_key() const noexcept {
-    if (!fusion_ops.empty()) return 0;
-    uint64_t k = static_cast<uint64_t>(kind) & 0x1Fu;
-    k |= (static_cast<uint64_t>(quant_mode) & 0xFu) << 5;
-    k |= (static_cast<uint64_t>(quant_mode_b) & 0xFu) << 9;
-    k |= (static_cast<uint64_t>(quant_mode_c) & 0xFu) << 13;
-    k |= (static_cast<uint64_t>(scale_format) & 0x3u) << 17;
-    k |= (static_cast<uint64_t>(scale_format_b) & 0x3u) << 19;
-    k |= (static_cast<uint64_t>(scale_format_c) & 0x3u) << 21;
-    k |= (static_cast<uint64_t>(batch_m) & 0xFu) << 23;
-    k |= (static_cast<uint64_t>(epilogue) & 0x3u) << 27;
-    k |= (static_cast<uint64_t>(kv_dtype) & 0xFu) << 29;
-    k |= (static_cast<uint64_t>(qk_norm ? 1u : 0u)) << 33;
-    k |= (static_cast<uint64_t>(normalize_probe ? 1u : 0u)) << 34;
-    k |= (static_cast<uint64_t>(head_dim) & 0x1FFu) << 35;
-    k |= (static_cast<uint64_t>(page_size) & 0x7Fu) << 44;
-    k |= (static_cast<uint64_t>(group_size) & 0x1FFu) << 51;
-    k |= (static_cast<uint64_t>(has_bias ? 1u : 0u)) << 60;
-    uint64_t mix = (static_cast<uint64_t>(group_size_b) * 1315423911ULL) ^
-                   (static_cast<uint64_t>(group_size_c) * 2654435761ULL);
-    uint64_t h = (k ^ (mix << 11)) | (1ULL << 63);
-    return h;
+    uint64_t h = 0x243f6a8885a308d3ULL;
+    uint64_t w0 = (static_cast<uint64_t>(kind)) |
+                  (static_cast<uint64_t>(quant_mode) << 8) |
+                  (static_cast<uint64_t>(quant_mode_b) << 16) |
+                  (static_cast<uint64_t>(quant_mode_c) << 24) |
+                  (static_cast<uint64_t>(scale_format) << 32) |
+                  (static_cast<uint64_t>(scale_format_b) << 40) |
+                  (static_cast<uint64_t>(scale_format_c) << 48) |
+                  (static_cast<uint64_t>(kv_dtype) << 56);
+    uint64_t w1 = (static_cast<uint64_t>(group_size)) |
+                  (static_cast<uint64_t>(group_size_b) << 32);
+    uint64_t w2 = (static_cast<uint64_t>(group_size_c)) |
+                  (static_cast<uint64_t>(head_dim) << 32);
+    uint64_t w3 = (static_cast<uint64_t>(tile_m)) |
+                  (static_cast<uint64_t>(tile_n) << 32);
+    uint64_t w4 = (static_cast<uint64_t>(tile_k)) |
+                  (static_cast<uint64_t>(batch_m) << 32);
+    uint64_t w5 = (static_cast<uint64_t>(page_size)) |
+                  (static_cast<uint64_t>(epilogue) << 32) |
+                  (static_cast<uint64_t>(has_bias ? 1u : 0u) << 40) |
+                  (static_cast<uint64_t>(qk_norm ? 1u : 0u) << 41) |
+                  (static_cast<uint64_t>(normalize_probe ? 1u : 0u) << 42) |
+                  (static_cast<uint64_t>(fusion_ops.size()) << 48);
+    splitmix64_mix(h, w0);
+    splitmix64_mix(h, w1);
+    splitmix64_mix(h, w2);
+    splitmix64_mix(h, w3);
+    splitmix64_mix(h, w4);
+    splitmix64_mix(h, w5);
+    for (FusionOpKind op : fusion_ops) {
+        splitmix64_mix(h, static_cast<uint64_t>(op));
+    }
+    return h == 0 ? 1ULL : h;
 }
 
 std::string KernelSpec::cache_key() const {
@@ -83,6 +103,7 @@ std::string KernelSpec::cache_key() const {
 
 MicroCompiler::MicroCompiler(std::shared_ptr<MetalDevice> device, std::string archive_path)
     : device_(std::move(device)), archive_path_(std::move(archive_path)) {
+    fast_table_.resize(256);
     @autoreleasepool {
         if (!archive_path_.empty() && device_) {
             id<MTLDevice> dev = (__bridge id<MTLDevice>)device_->raw_device();
@@ -135,29 +156,53 @@ std::string MicroCompiler::emit_msl(const KernelSpec& spec, std::string& out_ker
     return "";
 }
 
-Result<void*> MicroCompiler::get_or_compile_pso(const KernelSpec& spec) {
-    uint64_t fk = spec.fast_key();
-    if (fk != 0) [[likely]] {
-        uint32_t slot = static_cast<uint32_t>((fk ^ (fk >> 16) ^ (fk >> 32)) & kFastTableMask);
-        std::lock_guard<std::mutex> lock(mu_);
-        if (fast_table_[slot].key == fk) [[likely]] {
-            ++stats_.memory_cache_hits;
-            return fast_table_[slot].pso;
+void MicroCompiler::insert_fast_pso_locked(uint64_t hash, const KernelSpec& spec, void* pso) {
+    if ((fast_count_ + 1) * 10 >= fast_table_.size() * 7) {
+        std::vector<FastPsoSlot> next(fast_table_.size() * 2);
+        const size_t nmask = next.size() - 1;
+        for (auto& sl : fast_table_) {
+            if (sl.hash == 0) continue;
+            size_t idx = static_cast<size_t>(sl.hash) & nmask;
+            while (next[idx].hash != 0) idx = (idx + 1) & nmask;
+            next[idx] = std::move(sl);
         }
-        auto it = fast_pso_cache_.find(fk);
-        if (it != fast_pso_cache_.end()) [[likely]] {
-            fast_table_[slot] = {fk, it->second};
-            ++stats_.memory_cache_hits;
-            return it->second;
+        fast_table_.swap(next);
+    }
+    const size_t mask = fast_table_.size() - 1;
+    size_t idx = static_cast<size_t>(hash) & mask;
+    while (fast_table_[idx].hash != 0) {
+        if (fast_table_[idx].hash == hash && fast_table_[idx].spec == spec) {
+            fast_table_[idx].pso = pso;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+    fast_table_[idx].hash = hash;
+    fast_table_[idx].pso = pso;
+    fast_table_[idx].spec = spec;
+    ++fast_count_;
+}
+
+Result<void*> MicroCompiler::get_or_compile_pso(const KernelSpec& spec) {
+    const uint64_t fk = spec.fast_key();
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        const size_t mask = fast_table_.size() - 1;
+        size_t idx = static_cast<size_t>(fk) & mask;
+        while (fast_table_[idx].hash != 0) {
+            const FastPsoSlot& sl = fast_table_[idx];
+            if (sl.hash == fk && sl.spec == spec) [[likely]] {
+                ++stats_.memory_cache_hits;
+                return sl.pso;
+            }
+            idx = (idx + 1) & mask;
         }
     }
     auto cp = get_or_compile(spec);
     if (!cp) [[unlikely]] return cp.error();
-    if (fk != 0) [[likely]] {
-        uint32_t slot = static_cast<uint32_t>((fk ^ (fk >> 16) ^ (fk >> 32)) & kFastTableMask);
+    {
         std::lock_guard<std::mutex> lock(mu_);
-        fast_pso_cache_[fk] = cp.value().pipeline_state;
-        fast_table_[slot] = {fk, cp.value().pipeline_state};
+        insert_fast_pso_locked(fk, spec, cp.value().pipeline_state);
     }
     return cp.value().pipeline_state;
 }

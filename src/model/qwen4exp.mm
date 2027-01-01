@@ -192,6 +192,7 @@ struct Qwen4ExpRunner::Impl {
     std::unique_ptr<PoolAllocator> allocator;
 
     TensorRef tok_embd, output, hc_head_norm, hc_head_down, hc_head_up;
+    uint32_t tok_embd_buf_mask = 0;
     std::vector<Qwen4Layer> layers;
     uint32_t n_recr_layers = 0;
     uint32_t n_attn_layers = 0;
@@ -203,6 +204,36 @@ struct Qwen4ExpRunner::Impl {
     uint64_t ple_file_offset = 0;
     uint64_t ple_row_bytes = 0;
     std::vector<uint32_t> token_history;
+
+    // Preallocated O(1) power-of-2 6-gram hash table for MTP draft lookup (replaces O(pos) backward scan).
+    static constexpr uint32_t kNgram6Slots = 1u << 15;
+    static constexpr uint32_t kNgram6Mask = kNgram6Slots - 1u;
+    struct Ngram6Entry {
+        uint64_t hash = 0;
+        uint32_t end_pos = 0;
+        uint32_t gen = 0;
+    };
+    std::vector<Ngram6Entry> ngram6_table;
+    uint32_t ngram6_indexed_len = 0;
+    uint32_t ngram6_gen = 1;
+
+    static uint64_t hash_6gram(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f) noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        const uint32_t toks[6] = {a, b, c, d, e, f};
+        for (uint32_t t : toks) {
+            h ^= uint64_t(t) + 0x9e3779b97f4a7c15ULL;
+            h *= 1099511628211ULL;
+        }
+        return h == 0 ? 1ULL : h;
+    }
+
+    void reset_ngram6() {
+        ngram6_indexed_len = 0;
+        if (++ngram6_gen == 0u) {
+            for (auto& e : ngram6_table) e.gen = 0;
+            ngram6_gen = 1u;
+        }
+    }
 
     Qwen4Acts a{};
     Inkling2StepTiming timing{};
@@ -550,11 +581,9 @@ void Qwen4ExpRunner::Impl::fill_ple_embeddings(const uint32_t* tokens, uint32_t 
             if (prev == eos) cut = true;
             ctx[s] = cut ? eos : prev;
         }
+        uint64_t mixed = uint64_t(ctx[0]) * cfg.ple_multipliers[0];
         for (uint32_t n = 2; n <= ng; ++n) {
-            uint64_t mixed = uint64_t(ctx[0]) * cfg.ple_multipliers[0];
-            for (uint32_t j = 1; j < n; ++j) {
-                mixed ^= uint64_t(ctx[j]) * cfg.ple_multipliers[j];
-            }
+            mixed ^= uint64_t(ctx[n - 1]) * cfg.ple_multipliers[n - 1];
             const uint32_t base = (n - 2) * per_g;
             for (uint32_t g = 0; g < per_g; ++g) {
                 const uint32_t h = base + g;
@@ -1131,7 +1160,7 @@ Result<uint32_t> Qwen4ExpRunner::Impl::run_trunk(const uint32_t* tokens, uint32_
     }
 
     GpuEncoder e(*lib);
-    use_mask(e, buf_bit_for(tok_embd.addr));
+    use_mask(e, tok_embd_buf_mask);
     kargs::GetRowArgs gr{tok_embd.addr, a.token, a.embd, tok_embd.type, cfg.n_embd, 1.0f};
     e.dispatch(Kernel::GetRow, gr, {cfg.n_embd / 16, T}, {16, 1});
 
@@ -1346,9 +1375,11 @@ Result<std::unique_ptr<Qwen4ExpRunner>> Qwen4ExpRunner::create(const std::string
             impl->draft_output = impl->output;
         }
 
-        impl->head_buf_mask = impl->buf_bit_for(impl->tok_embd.addr) | impl->buf_bit_for(impl->output.addr) |
+        impl->tok_embd_buf_mask = impl->buf_bit_for(impl->tok_embd.addr);
+        impl->head_buf_mask = impl->tok_embd_buf_mask | impl->buf_bit_for(impl->output.addr) |
                               impl->buf_bit_for(impl->hc_head_norm.addr) | impl->buf_bit_for(impl->hc_head_down.addr) |
                               impl->buf_bit_for(impl->hc_head_up.addr);
+        impl->ngram6_table.assign(Impl::kNgram6Slots, Impl::Ngram6Entry{});
         impl->layer_buf_mask.assign(impl->layers.size(), 0);
         for (size_t il = 0; il < impl->layers.size(); ++il) {
             const auto& L = impl->layers[il];
@@ -1393,6 +1424,7 @@ void Qwen4ExpRunner::reset() {
     std::memset(impl_->ple_conv_buf.contents, 0, impl_->ple_conv_buf.length);
     std::memset(impl_->kv_buf.contents, 0, impl_->kv_buf.length);
     impl_->token_history.clear();
+    impl_->reset_ngram6();
     impl_->mtp_q_len = 0;
 }
 
@@ -1441,15 +1473,33 @@ Result<std::vector<uint32_t>> Qwen4ExpRunner::step_mtp_greedy(uint32_t token, ui
     bool used_ngram = false;
     if (pos >= 6 && impl_->token_history.size() >= pos && impl_->mtp_q_len + 2 < kMtpChunk) {
         const auto& hist = impl_->token_history;
+        if (impl_->ngram6_indexed_len > pos) {
+            impl_->reset_ngram6();
+        }
+        // Incrementally index new 6-grams ending at m in [5 .. pos - 2]: O(1) amortized per step.
+        if (pos >= 7) {
+            const uint32_t target_end = pos - 1;
+            uint32_t m_start = std::max<uint32_t>(5u, impl_->ngram6_indexed_len);
+            for (uint32_t m = m_start; m < target_end; ++m) {
+                const uint64_t h = Impl::hash_6gram(
+                    hist[m - 5], hist[m - 4], hist[m - 3], hist[m - 2], hist[m - 1], hist[m]);
+                const uint32_t slot = uint32_t((h ^ (h >> 16) ^ (h >> 32)) & Impl::kNgram6Mask);
+                impl_->ngram6_table[slot] = Impl::Ngram6Entry{h, m, impl_->ngram6_gen};
+            }
+            impl_->ngram6_indexed_len = std::max(impl_->ngram6_indexed_len, target_end);
+        }
+
         const uint32_t h0 = hist[pos - 5], h1 = hist[pos - 4], h2 = hist[pos - 3];
         const uint32_t h3 = hist[pos - 2], h4 = hist[pos - 1], h5 = token;
-        for (uint32_t i = pos - 1; i >= 6; --i) {
-            const uint32_t m = i - 1;
+        const uint64_t qh = Impl::hash_6gram(h0, h1, h2, h3, h4, h5);
+        const uint32_t qslot = uint32_t((qh ^ (qh >> 16) ^ (qh >> 32)) & Impl::kNgram6Mask);
+        const auto& ent = impl_->ngram6_table[qslot];
+        if (ent.gen == impl_->ngram6_gen && ent.hash == qh && ent.end_pos >= 5 && ent.end_pos + 1 < pos) {
+            const uint32_t m = ent.end_pos;
             if (hist[m] == h5 && hist[m - 1] == h4 && hist[m - 2] == h3 &&
                 hist[m - 3] == h2 && hist[m - 4] == h1 && hist[m - 5] == h0) {
                 draft_tok = hist[m + 1];
                 used_ngram = true;
-                break;
             }
         }
     }
@@ -1549,6 +1599,7 @@ bool Qwen4ExpRunner::restore_state(const Qwen4ExpSnapshot& snap) {
         std::memcpy(kv_dst + size_t(i) * stride_per_buf, snap.kv_data.data() + size_t(i) * used_per_buf, used_per_buf);
     }
     impl_->token_history = snap.tokens;
+    impl_->reset_ngram6();
     impl_->mtp_q_len = 0;
     return true;
 }

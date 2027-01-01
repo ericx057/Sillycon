@@ -54,6 +54,14 @@ public:
         return s;
     }
 
+    Result<void> skip_string() {
+        auto n = read<uint64_t>();
+        if (!n) return n.error();
+        if (n.value() > kMaxStringBytes || pos_ + n.value() > size_) return err("GGUF string out of bounds");
+        pos_ += n.value();
+        return ok();
+    }
+
     Result<void> skip(uint64_t n) {
         if (pos_ + n > size_) return err("GGUF truncated");
         pos_ += n;
@@ -105,11 +113,18 @@ Result<GgufValue> read_value(Cursor& c, uint32_t t, bool keep_str_array) {
     if (n.value() > kMaxArrayItems) return err("GGUF array too large");
     out.is_array = true;
     if (et.value() == 8) {
-        if (keep_str_array) out.strs.reserve(n.value());
-        for (uint64_t i = 0; i < n.value(); ++i) {
-            auto s = c.read_string();
-            if (!s) return s.error();
-            if (keep_str_array) out.strs.push_back(std::move(s.value()));
+        if (keep_str_array) {
+            out.strs.reserve(n.value());
+            for (uint64_t i = 0; i < n.value(); ++i) {
+                auto s = c.read_string();
+                if (!s) return s.error();
+                out.strs.push_back(std::move(s.value()));
+            }
+        } else {
+            for (uint64_t i = 0; i < n.value(); ++i) {
+                auto sk = c.skip_string();
+                if (!sk) return sk.error();
+            }
         }
         return out;
     }
@@ -229,6 +244,8 @@ Result<std::unique_ptr<GgufFile>> GgufFile::open(const std::string& path, bool l
     if (magic.value() != kGgufMagic) return err("not a GGUF file");
     if (version.value() < 2 || version.value() > 3) return err("unsupported GGUF version");
 
+    f->kv_.reserve(n_kv.value());
+    f->tensors_.reserve(n_tensors.value());
     for (uint64_t i = 0; i < n_kv.value(); ++i) {
         auto key = c.read_string();
         if (!key) return key.error();

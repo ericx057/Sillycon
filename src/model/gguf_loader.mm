@@ -22,6 +22,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -102,6 +103,16 @@ public:
         return s;
     }
 
+    Result<void> skip_string() {
+        auto len = read<uint64_t>();
+        if (!len) return len.error();
+        if (len.value() > (size_t(64) << 20) || pos_ + len.value() > size_) {
+            return err("Invalid string length in GGUF");
+        }
+        pos_ += static_cast<size_t>(len.value());
+        return ok();
+    }
+
     Result<void> skip(size_t n) {
         if (pos_ + n > size_) return err("Unexpected EOF while skipping GGUF field");
         pos_ += n;
@@ -116,36 +127,49 @@ private:
     size_t pos_ = 0;
 };
 
-Result<void> skip_gguf_value(BinaryReader& r, uint32_t vtype) {
-    switch (vtype) {
-        case GGUF_TYPE_UINT8:
-        case GGUF_TYPE_INT8:
-        case GGUF_TYPE_BOOL: return r.skip(1);
-        case GGUF_TYPE_UINT16:
-        case GGUF_TYPE_INT16: return r.skip(2);
-        case GGUF_TYPE_UINT32:
-        case GGUF_TYPE_INT32:
-        case GGUF_TYPE_FLOAT32: return r.skip(4);
-        case GGUF_TYPE_UINT64:
-        case GGUF_TYPE_INT64:
-        case GGUF_TYPE_FLOAT64: return r.skip(8);
-        case GGUF_TYPE_STRING: {
-            auto s = r.read_string();
-            return s ? ok() : Result<void>(s.error());
+constexpr size_t gguf_scalar_byte_size(uint32_t vtype) noexcept {
+    constexpr uint8_t kSizes[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+    return vtype < 13u ? kSizes[vtype] : 0u;
+}
+
+Result<void> skip_gguf_array_elements(BinaryReader& r, uint32_t et, uint64_t cnt) {
+    if (size_t elem_sz = gguf_scalar_byte_size(et); elem_sz > 0) {
+        if (cnt > (std::numeric_limits<size_t>::max() / elem_sz)) {
+            return err("GGUF array byte size overflow");
         }
-        case GGUF_TYPE_ARRAY: {
-            auto et = r.read<uint32_t>();
-            auto cnt = r.read<uint64_t>();
-            if (!et) return et.error();
-            if (!cnt) return cnt.error();
-            for (uint64_t i = 0; i < cnt.value(); ++i) {
-                auto sk = skip_gguf_value(r, et.value());
-                if (!sk) return sk;
-            }
-            return ok();
-        }
-        default: return err("Unknown GGUF metadata value type");
+        return r.skip(static_cast<size_t>(cnt) * elem_sz);
     }
+    if (et == GGUF_TYPE_STRING) {
+        for (uint64_t i = 0; i < cnt; ++i) {
+            auto sk = r.skip_string();
+            if (!sk) return sk;
+        }
+        return ok();
+    }
+    for (uint64_t i = 0; i < cnt; ++i) {
+        auto sk = (et == GGUF_TYPE_ARRAY) ? [&]() -> Result<void> {
+            auto inner_et = r.read<uint32_t>();
+            auto inner_cnt = r.read<uint64_t>();
+            if (!inner_et) return inner_et.error();
+            if (!inner_cnt) return inner_cnt.error();
+            return skip_gguf_array_elements(r, inner_et.value(), inner_cnt.value());
+        }() : Result<void>(err("Unknown GGUF metadata value type"));
+        if (!sk) return sk;
+    }
+    return ok();
+}
+
+Result<void> skip_gguf_value(BinaryReader& r, uint32_t vtype) {
+    if (size_t sz = gguf_scalar_byte_size(vtype); sz > 0) return r.skip(sz);
+    if (vtype == GGUF_TYPE_STRING) return r.skip_string();
+    if (vtype == GGUF_TYPE_ARRAY) {
+        auto et = r.read<uint32_t>();
+        auto cnt = r.read<uint64_t>();
+        if (!et) return et.error();
+        if (!cnt) return cnt.error();
+        return skip_gguf_array_elements(r, et.value(), cnt.value());
+    }
+    return err("Unknown GGUF metadata value type");
 }
 
 Result<void> parse_gguf_kv(BinaryReader& r,
@@ -192,11 +216,7 @@ Result<void> parse_gguf_kv(BinaryReader& r,
             meta[key] = {std::move(arr)};
             return ok();
         }
-        for (uint64_t i = 0; i < cnt.value(); ++i) {
-            auto sk = skip_gguf_value(r, et.value());
-            if (!sk) return sk;
-        }
-        return ok();
+        return skip_gguf_array_elements(r, et.value(), cnt.value());
     }
     return skip_gguf_value(r, vtype);
 }

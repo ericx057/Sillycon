@@ -47,30 +47,16 @@ public:
     [[nodiscard]] uint32_t bos_id() const { return bos_id_; }
     [[nodiscard]] uint32_t eos_id() const { return eos_id_; }
     [[nodiscard]] bool has_token(const std::string& token) const {
-        return token_to_id_.find(std::string_view(token)) != token_to_id_.end();
+        return find_token_id(token).has_value();
     }
     [[nodiscard]] std::optional<uint32_t> token_id(const std::string& token) const {
-        auto it = token_to_id_.find(std::string_view(token));
-        if (it == token_to_id_.end()) return std::nullopt;
-        return it->second;
+        return find_token_id(token);
     }
 
 private:
-    struct TransparentStringHash {
-        using is_transparent = void;
-        size_t operator()(std::string_view sv) const noexcept {
-            uint64_t h = 14695981039346656037ULL;
-            for (unsigned char c : sv) {
-                h ^= c;
-                h *= 1099511628211ULL;
-            }
-            return static_cast<size_t>(h);
-        }
-    };
-
-    struct TransparentStringEqual {
-        using is_transparent = void;
-        bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+    struct VocabSlot {
+        uint64_t hash = 0;  // 0 == empty
+        uint32_t id = 0;
     };
 
     struct MergeSlot {
@@ -80,20 +66,46 @@ private:
         uint16_t len = 0;
     };
 
+    struct DecodedSpan {
+        uint32_t off = 0;
+        uint32_t len = 0;
+    };
+
+    struct TrieEdge {
+        uint8_t ch = 0;
+        uint32_t child = 0;
+    };
+
+    struct TrieNode {
+        uint32_t edge_off = 0;
+        uint16_t edge_len = 0;
+        uint16_t match_len = 0;
+        int32_t match_id = -1;
+    };
+
+    struct EncodeScratch;
+
+    void build_vocab_table();
+    void build_decoded_lut();
     void build_merge_table(const std::vector<std::string>& merges);
     void build_special_index();
+    [[nodiscard]] std::optional<uint32_t> find_token_id(std::string_view sv) const noexcept;
     [[nodiscard]] bool find_merge_rank(std::string_view a, std::string_view b, uint32_t& out_rank) const noexcept;
-    void encode_segment_into(std::string_view segment, std::vector<uint32_t>& out) const;
+    void encode_segment_into(std::string_view segment, std::vector<uint32_t>& out, EncodeScratch& scratch) const;
     void append_decoded_token(uint32_t token_id, std::string& out) const;
 
-    std::unordered_map<std::string, uint32_t, TransparentStringHash, TransparentStringEqual> token_to_id_;
     std::vector<std::string> id_to_token_;
+    std::vector<VocabSlot> vocab_table_;
+    std::string decoded_arena_;
+    std::vector<DecodedSpan> decoded_spans_;
     std::string merge_arena_;
     std::vector<MergeSlot> merge_table_;
     std::vector<std::pair<std::string, uint32_t>> special_tokens_;
-    std::array<std::vector<uint32_t>, 256> special_by_first_byte_;
+    std::array<int32_t, 256> special_root_child_{};
+    std::vector<TrieNode> special_trie_nodes_;
+    std::vector<TrieEdge> special_trie_edges_;
     bool has_special_tokens_ = false;
-    std::vector<bool> is_special_;
+    std::vector<uint8_t> is_special_;
     bool uses_gpt2_bytes_ = false;
     uint32_t bos_id_ = 1;
     uint32_t eos_id_ = 2;

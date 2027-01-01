@@ -74,11 +74,28 @@ public:
     [[nodiscard]] GcStats gc_stats() const { return gc_->stats(); }
 
 private:
+    static constexpr uint32_t kInvalidSlot = UINT32_MAX;
+
+    struct PrefixEntry {
+        uint64_t hash = 0;
+        uint32_t slot = kInvalidSlot;
+        uint8_t used = 0;
+    };
+
     PagedKVCache() = default;
 
     static uint64_t hash_block(uint64_t parent_hash, const uint32_t* tokens, uint32_t count);
     void decrement_slot_ref(uint32_t slot_id, uint64_t retire_fence);
     bool evict_idle_prefix_slot(uint64_t epoch);
+
+    // O(1) flat open-addressed prefix hash table (backward-shift deletion, zero heap churn).
+    uint32_t prefix_find(uint64_t hash) const noexcept;
+    void prefix_insert(uint64_t hash, uint32_t slot) noexcept;
+    void prefix_erase(uint64_t hash) noexcept;
+
+    // O(1) intrusive LRU list of idle cached prefix slots (refcount == 1).
+    void lru_push_back(uint32_t slot) noexcept;
+    void lru_unlink(uint32_t slot) noexcept;
 
     KvCacheConfig cfg_;
     std::shared_ptr<MetalDevice> device_;
@@ -90,8 +107,16 @@ private:
     std::vector<MetalBuffer> v_scales_;
 
     std::vector<uint32_t> slot_refcounts_;
-    std::unordered_map<uint64_t, uint32_t> prefix_hash_to_slot_;
-    std::unordered_map<uint32_t, uint64_t> slot_to_prefix_hash_;
+    std::vector<uint64_t> slot_prefix_hash_;
+    std::vector<uint8_t> slot_has_prefix_;
+    std::vector<uint32_t> lru_prev_;
+    std::vector<uint32_t> lru_next_;
+    std::vector<uint8_t> in_lru_;
+    uint32_t lru_head_ = kInvalidSlot;
+    uint32_t lru_tail_ = kInvalidSlot;
+    std::vector<PrefixEntry> prefix_table_;
+    size_t prefix_mask_ = 0;
+
     std::unordered_map<uint64_t, SequenceKvState> sequences_;
     mutable uint64_t last_seq_id_ = UINT64_MAX;
     mutable SequenceKvState* last_seq_ptr_ = nullptr;

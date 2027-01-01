@@ -111,53 +111,119 @@ bool is_chunked_encoding(std::string_view header_block) {
 
 enum class ChunkedParseState { Complete, Incomplete, Error, TooLarge };
 
-ChunkedParseState try_decode_chunked(std::string_view body, size_t max_body_bytes, std::string& decoded) {
-    decoded.clear();
+// O(B) incremental HTTP/1.1 chunked transfer-encoding decoder.
+struct ChunkedDecoder {
+    enum class Phase { SizeLine, Data, DataCrLf, Trailers, Done, Failed };
+
+    size_t max_body_bytes = 0;
     size_t pos = 0;
-    while (true) {
-        size_t line_end = body.find("\r\n", pos);
-        if (line_end == std::string_view::npos) return ChunkedParseState::Incomplete;
+    size_t chunk_remaining = 0;
+    size_t scan_pos = 0;
+    Phase phase = Phase::SizeLine;
+    ChunkedParseState state = ChunkedParseState::Incomplete;
+    std::string decoded;
 
-        std::string_view size_part = body.substr(pos, line_end - pos);
-        if (size_t semi = size_part.find(';'); semi != std::string_view::npos) {
-            size_part = size_part.substr(0, semi);
-        }
-        std::string hex_str = trim_ascii(size_part);
-        if (hex_str.empty()) return ChunkedParseState::Error;
+    explicit ChunkedDecoder(size_t max_bytes) : max_body_bytes(max_bytes) {}
 
-        size_t chunk_size = 0;
-        for (char c : hex_str) {
-            unsigned digit = 0;
-            if (c >= '0' && c <= '9') digit = static_cast<unsigned>(c - '0');
-            else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned>(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') digit = static_cast<unsigned>(c - 'A' + 10);
-            else return ChunkedParseState::Error;
-            if (chunk_size > (std::numeric_limits<size_t>::max() - digit) / 16) {
-                return ChunkedParseState::TooLarge;
+    ChunkedParseState feed(std::string_view body) {
+        if (state != ChunkedParseState::Incomplete) return state;
+        while (true) {
+            if (phase == Phase::SizeLine) {
+                size_t search_from = scan_pos > pos ? scan_pos : pos;
+                size_t line_end = body.find("\r\n", search_from);
+                if (line_end == std::string_view::npos) {
+                    scan_pos = body.size() > pos ? body.size() - 1 : pos;
+                    return ChunkedParseState::Incomplete;
+                }
+                std::string_view size_part = body.substr(pos, line_end - pos);
+                if (size_t semi = size_part.find(';'); semi != std::string_view::npos) {
+                    size_part = size_part.substr(0, semi);
+                }
+                size_t hs = 0;
+                while (hs < size_part.size() && std::isspace(static_cast<unsigned char>(size_part[hs]))) ++hs;
+                size_t he = size_part.size();
+                while (he > hs && std::isspace(static_cast<unsigned char>(size_part[he - 1]))) --he;
+                std::string_view hex_sv = size_part.substr(hs, he - hs);
+                if (hex_sv.empty()) {
+                    phase = Phase::Failed;
+                    return state = ChunkedParseState::Error;
+                }
+
+                size_t chunk_size = 0;
+                for (char c : hex_sv) {
+                    unsigned digit = 0;
+                    if (c >= '0' && c <= '9') digit = static_cast<unsigned>(c - '0');
+                    else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned>(c - 'a' + 10);
+                    else if (c >= 'A' && c <= 'F') digit = static_cast<unsigned>(c - 'A' + 10);
+                    else {
+                        phase = Phase::Failed;
+                        return state = ChunkedParseState::Error;
+                    }
+                    if (chunk_size > (std::numeric_limits<size_t>::max() - digit) / 16) {
+                        phase = Phase::Failed;
+                        return state = ChunkedParseState::TooLarge;
+                    }
+                    chunk_size = (chunk_size << 4) | digit;
+                }
+
+                pos = line_end + 2;
+                scan_pos = pos;
+                if (chunk_size == 0) {
+                    phase = Phase::Trailers;
+                    continue;
+                }
+                if (chunk_size > max_body_bytes || decoded.size() > max_body_bytes - chunk_size) {
+                    phase = Phase::Failed;
+                    return state = ChunkedParseState::TooLarge;
+                }
+                chunk_remaining = chunk_size;
+                phase = Phase::Data;
+            } else if (phase == Phase::Data) {
+                size_t avail = body.size() - pos;
+                if (avail == 0) return ChunkedParseState::Incomplete;
+                size_t take = std::min(avail, chunk_remaining);
+                decoded.append(body.data() + pos, take);
+                pos += take;
+                chunk_remaining -= take;
+                if (chunk_remaining > 0) return ChunkedParseState::Incomplete;
+                phase = Phase::DataCrLf;
+            } else if (phase == Phase::DataCrLf) {
+                if (body.size() < pos + 2) return ChunkedParseState::Incomplete;
+                if (body[pos] != '\r' || body[pos + 1] != '\n') {
+                    phase = Phase::Failed;
+                    return state = ChunkedParseState::Error;
+                }
+                pos += 2;
+                scan_pos = pos;
+                phase = Phase::SizeLine;
+            } else if (phase == Phase::Trailers) {
+                if (body.size() < pos + 2) return ChunkedParseState::Incomplete;
+                if (body[pos] == '\r' && body[pos + 1] == '\n') {
+                    pos += 2;
+                    phase = Phase::Done;
+                    return state = ChunkedParseState::Complete;
+                }
+                size_t search_from = scan_pos > pos ? scan_pos : pos;
+                size_t end = body.find("\r\n\r\n", search_from);
+                if (end == std::string_view::npos) {
+                    scan_pos = body.size() > pos + 3 ? body.size() - 3 : pos;
+                    return ChunkedParseState::Incomplete;
+                }
+                pos = end + 4;
+                phase = Phase::Done;
+                return state = ChunkedParseState::Complete;
+            } else {
+                return state;
             }
-            chunk_size = (chunk_size << 4) | digit;
         }
-
-        pos = line_end + 2;
-        if (chunk_size == 0) {
-            if (body.size() < pos + 2) return ChunkedParseState::Incomplete;
-            if (body.substr(pos, 2) == "\r\n") return ChunkedParseState::Complete;
-            return body.find("\r\n\r\n", pos) == std::string_view::npos
-                ? ChunkedParseState::Incomplete
-                : ChunkedParseState::Complete;
-        }
-
-        if (chunk_size > max_body_bytes || decoded.size() > max_body_bytes - chunk_size) {
-            return ChunkedParseState::TooLarge;
-        }
-        if (body.size() < pos + chunk_size + 2) return ChunkedParseState::Incomplete;
-        if (body[pos + chunk_size] != '\r' || body[pos + chunk_size + 1] != '\n') {
-            return ChunkedParseState::Error;
-        }
-
-        decoded.append(body.substr(pos, chunk_size));
-        pos += chunk_size + 2;
     }
+};
+
+ChunkedParseState try_decode_chunked(std::string_view body, size_t max_body_bytes, std::string& decoded) {
+    ChunkedDecoder dec(max_body_bytes);
+    ChunkedParseState st = dec.feed(body);
+    decoded = std::move(dec.decoded);
+    return st;
 }
 
 std::string strip_query_string(const std::string& path) {
@@ -252,26 +318,13 @@ HttpResponse LocalHttpServer::handle_model_by_id(const std::string& model_id) {
     return {200, "application/json", make_model_entry(cfg_.model_name, unix_timestamp_now()).dump()};
 }
 
-HttpResponse LocalHttpServer::handle_chat_completions(const std::string& body) {
-    auto req_res = parse_chat_request(body, backend_.tokenizer());
-    if (!req_res) {
-        return {400, "application/json", error_body(req_res.error().message, "invalid_request_error")};
-    }
-    const auto& req = req_res.value();
+namespace {
 
-    if (req.stream) {
-        std::string sse_body;
-        handle_chat_completions_streaming(body, [&](const std::string& wire) {
-            sse_body += wire;
-            return true;
-        });
-        if (size_t body_start = sse_body.find("\r\n\r\n"); body_start != std::string::npos) {
-            sse_body.erase(0, body_start + 4);
-        }
-        return {200, "text/event-stream; charset=utf-8", std::move(sse_body)};
-    }
-
-    auto gen = backend_.generate(req.prompt, req.params);
+HttpResponse execute_chat_completions_non_streaming(
+    ChatBackend& backend,
+    const HttpServerConfig& cfg,
+    const ParsedChatRequest& req) {
+    auto gen = backend.generate(req.prompt, req.params);
     if (!gen) {
         return {500, "application/json", error_body(gen.error().message, "server_error")};
     }
@@ -341,7 +394,7 @@ HttpResponse LocalHttpServer::handle_chat_completions(const std::string& body) {
     resp["id"] = "chatcmpl-" + std::to_string(g.request_id);
     resp["object"] = "chat.completion";
     resp["created"] = unix_timestamp_now();
-    resp["model"] = cfg_.model_name;
+    resp["model"] = cfg.model_name;
     resp["system_fingerprint"] = "sillycon";
     resp["choices"] = JsonValue(std::move(choices));
     resp["usage"] = make_usage_json(g.telemetry);
@@ -349,21 +402,11 @@ HttpResponse LocalHttpServer::handle_chat_completions(const std::string& body) {
     return {200, "application/json", JsonValue(std::move(resp)).dump()};
 }
 
-void LocalHttpServer::handle_chat_completions_streaming(
-    const std::string& body,
+void execute_chat_completions_streaming(
+    ChatBackend& backend,
+    const HttpServerConfig& cfg,
+    const ParsedChatRequest& req,
     const std::function<bool(const std::string& wire_bytes)>& on_wire_bytes) {
-    auto req_res = parse_chat_request(body, backend_.tokenizer());
-    if (!req_res) {
-        on_wire_bytes(format_http_response(
-            {400, "application/json", error_body(req_res.error().message, "invalid_request_error")}));
-        return;
-    }
-    const auto& req = req_res.value();
-    if (!req.stream) {
-        on_wire_bytes(format_http_response(handle_chat_completions(body)));
-        return;
-    }
-
     if (!on_wire_bytes(format_sse_headers())) return;
 
     const int64_t created = unix_timestamp_now();
@@ -374,7 +417,7 @@ void LocalHttpServer::handle_chat_completions_streaming(
         role_delta["role"] = "assistant";
         role_delta["content"] = "";
         if (!on_wire_bytes(format_sse_data(
-                make_sse_chunk(chunk_id, created, cfg_.model_name, std::move(role_delta), std::nullopt)))) {
+                make_sse_chunk(chunk_id, created, cfg.model_name, std::move(role_delta), std::nullopt)))) {
             return;
         }
     }
@@ -383,10 +426,11 @@ void LocalHttpServer::handle_chat_completions_streaming(
     bool hit_stop = false;
     bool in_tool_buffer = false;
     std::string pending;
-    std::string accumulated_for_stop;
+    std::string stop_window;
     size_t max_stop_len = 0;
     for (const auto& s : req.stop_sequences) max_stop_len = std::max(max_stop_len, s.size());
     size_t emitted_tool_calls = 0;
+    size_t tool_close_search_pos = 0;
 
     enum class InkSection { Header, Text, Thinking, Tool };
     InkSection ink_section = req.inkling2_starts_in_text ? InkSection::Text : InkSection::Header;
@@ -394,13 +438,14 @@ void LocalHttpServer::handle_chat_completions_streaming(
     std::string ink_tool_tail;
     bool ink_tool_started = false;
     size_t ink_tool_idx = 0;
+    size_t ink_args_search_pos = 0;
 
     auto emit_text = [&](const std::string& s) {
         if (!client_alive || s.empty()) return;
         JsonValue::Object delta;
         delta["content"] = s;
         client_alive = on_wire_bytes(format_sse_data(
-            make_sse_chunk(chunk_id, created, cfg_.model_name, std::move(delta), std::nullopt)));
+            make_sse_chunk(chunk_id, created, cfg.model_name, std::move(delta), std::nullopt)));
     };
 
     auto emit_reasoning = [&](const std::string& s) {
@@ -408,7 +453,7 @@ void LocalHttpServer::handle_chat_completions_streaming(
         JsonValue::Object delta;
         delta["reasoning_content"] = s;
         client_alive = on_wire_bytes(format_sse_data(
-            make_sse_chunk(chunk_id, created, cfg_.model_name, std::move(delta), std::nullopt)));
+            make_sse_chunk(chunk_id, created, cfg.model_name, std::move(delta), std::nullopt)));
     };
 
     auto emit_tool_call = [&](const ParsedToolCall& tc) {
@@ -420,7 +465,7 @@ void LocalHttpServer::handle_chat_completions_streaming(
         JsonValue::Object delta;
         delta["tool_calls"] = JsonValue(std::move(tc_arr));
         client_alive = on_wire_bytes(format_sse_data(
-            make_sse_chunk(chunk_id, created, cfg_.model_name, std::move(delta), std::nullopt)));
+            make_sse_chunk(chunk_id, created, cfg.model_name, std::move(delta), std::nullopt)));
     };
 
     auto emit_tool_args_delta = [&](size_t idx, const std::string& args_chunk) {
@@ -435,7 +480,7 @@ void LocalHttpServer::handle_chat_completions_streaming(
         JsonValue::Object delta;
         delta["tool_calls"] = JsonValue(std::move(tc_arr));
         client_alive = on_wire_bytes(format_sse_data(
-            make_sse_chunk(chunk_id, created, cfg_.model_name, std::move(delta), std::nullopt)));
+            make_sse_chunk(chunk_id, created, cfg.model_name, std::move(delta), std::nullopt)));
     };
 
     auto flush_ink_tool_tail = [&](bool final_flush) {
@@ -460,7 +505,7 @@ void LocalHttpServer::handle_chat_completions_streaming(
         ink_tool_started = false;
     };
 
-    auto gen = backend_.generate(req.prompt, req.params, [&](const std::string& piece) {
+    auto gen = backend.generate(req.prompt, req.params, [&](const std::string& piece) {
         if (!client_alive || hit_stop || piece.empty()) return;
 
         if (req.is_inkling2) {
@@ -481,6 +526,7 @@ void LocalHttpServer::handle_chat_completions_streaming(
                 ink_tool_buf.clear();
                 ink_tool_tail.clear();
                 ink_tool_started = false;
+                ink_args_search_pos = 0;
                 return;
             }
             if (piece == "<|end_message|>") {
@@ -518,9 +564,16 @@ void LocalHttpServer::handle_chat_completions_streaming(
                     flush_ink_tool_tail(false);
                 } else {
                     ink_tool_buf += piece;
-                    size_t args_key = ink_tool_buf.find("\"args\"");
-                    if (args_key == std::string::npos) args_key = ink_tool_buf.find("\"arguments\"");
-                    if (args_key != std::string::npos) {
+                    size_t args_key = ink_tool_buf.find("\"args\"", ink_args_search_pos);
+                    if (args_key == std::string::npos) {
+                        args_key = ink_tool_buf.find("\"arguments\"", ink_args_search_pos);
+                    }
+                    if (args_key == std::string::npos) {
+                        constexpr size_t kMaxKeyOverlap = 10;  // len("\"arguments\"") - 1
+                        ink_args_search_pos = ink_tool_buf.size() > kMaxKeyOverlap
+                            ? ink_tool_buf.size() - kMaxKeyOverlap
+                            : 0;
+                    } else {
                         size_t colon = ink_tool_buf.find(':', args_key);
                         if (colon != std::string::npos && colon + 1 < ink_tool_buf.size()) {
                             size_t val_start = colon + 1;
@@ -550,9 +603,10 @@ void LocalHttpServer::handle_chat_completions_streaming(
                                         JsonValue::Object delta;
                                         delta["tool_calls"] = JsonValue(std::move(tc_arr));
                                         client_alive = on_wire_bytes(format_sse_data(make_sse_chunk(
-                                            chunk_id, created, cfg_.model_name, std::move(delta), std::nullopt)));
+                                            chunk_id, created, cfg.model_name, std::move(delta), std::nullopt)));
                                         ink_tool_tail = ink_tool_buf.substr(val_start);
                                         ink_tool_buf.clear();
+                                        ink_args_search_pos = 0;
                                         flush_ink_tool_tail(false);
                                     }
                                 }
@@ -565,8 +619,10 @@ void LocalHttpServer::handle_chat_completions_streaming(
         }
 
         if (!req.stop_sequences.empty()) {
-            accumulated_for_stop += piece;
-            if (trim_at_stop_sequence(accumulated_for_stop, req.stop_sequences)) {
+            // Bounded rolling window of at most (max_stop_len - 1) + piece.size() bytes:
+            // O(G * S) total instead of O(G^2 * S).
+            stop_window += piece;
+            if (trim_at_stop_sequence(stop_window, req.stop_sequences)) {
                 pending += piece;
                 trim_at_stop_sequence(pending, req.stop_sequences);
                 if (!pending.empty()) {
@@ -575,6 +631,11 @@ void LocalHttpServer::handle_chat_completions_streaming(
                 }
                 hit_stop = true;
                 return;
+            }
+            if (max_stop_len <= 1) {
+                stop_window.clear();
+            } else if (stop_window.size() >= max_stop_len) {
+                stop_window.erase(0, stop_window.size() - (max_stop_len - 1));
             }
         }
 
@@ -600,6 +661,7 @@ void LocalHttpServer::handle_chat_completions_streaming(
                     emit_text(pending.substr(0, tag_pos));
                     pending.erase(0, tag_pos);
                     in_tool_buffer = true;
+                    tool_close_search_pos = 0;
                     continue;
                 }
                 size_t keep = std::min<size_t>(pending.size(), std::string_view("<tool_call>").size() - 1);
@@ -610,12 +672,19 @@ void LocalHttpServer::handle_chat_completions_streaming(
                 }
                 break;
             }
-            size_t close_pos = pending.find("</tool_call>");
-            if (close_pos == std::string::npos) break;
-            size_t block_end = close_pos + std::string_view("</tool_call>").size();
+            constexpr std::string_view kCloseTag = "</tool_call>";
+            size_t close_pos = pending.find(kCloseTag, tool_close_search_pos);
+            if (close_pos == std::string::npos) {
+                tool_close_search_pos = pending.size() >= kCloseTag.size()
+                    ? pending.size() - (kCloseTag.size() - 1)
+                    : 0;
+                break;
+            }
+            size_t block_end = close_pos + kCloseTag.size();
             std::string block = pending.substr(0, block_end);
             pending.erase(0, block_end);
             in_tool_buffer = false;
+            tool_close_search_pos = 0;
 
             std::string cleaned;
             auto calls = extract_tool_calls_from_text(block, cleaned);
@@ -662,7 +731,7 @@ void LocalHttpServer::handle_chat_completions_streaming(
         : (hit_stop ? std::string("stop") : g.finish_reason);
 
     if (!on_wire_bytes(format_sse_data(
-            make_sse_chunk(chunk_id, created, cfg_.model_name, JsonValue::Object{}, finish_reason)))) {
+            make_sse_chunk(chunk_id, created, cfg.model_name, JsonValue::Object{}, finish_reason)))) {
         return;
     }
 
@@ -671,13 +740,55 @@ void LocalHttpServer::handle_chat_completions_streaming(
         usage_chunk["id"] = chunk_id;
         usage_chunk["object"] = "chat.completion.chunk";
         usage_chunk["created"] = created;
-        usage_chunk["model"] = cfg_.model_name;
+        usage_chunk["model"] = cfg.model_name;
         usage_chunk["choices"] = JsonValue::Array{};
         usage_chunk["usage"] = make_usage_json(g.telemetry);
         if (!on_wire_bytes(format_sse_data(JsonValue(std::move(usage_chunk))))) return;
     }
 
     on_wire_bytes("data: [DONE]\n\n");
+}
+
+}  // namespace
+
+HttpResponse LocalHttpServer::handle_chat_completions(const std::string& body) {
+    auto req_res = parse_chat_request(body, backend_.tokenizer());
+    if (!req_res) {
+        return {400, "application/json", error_body(req_res.error().message, "invalid_request_error")};
+    }
+    const auto& req = req_res.value();
+
+    if (req.stream) {
+        std::string sse_body;
+        execute_chat_completions_streaming(backend_, cfg_, req, [&](const std::string& wire) {
+            sse_body += wire;
+            return true;
+        });
+        if (size_t body_start = sse_body.find("\r\n\r\n"); body_start != std::string::npos) {
+            sse_body.erase(0, body_start + 4);
+        }
+        return {200, "text/event-stream; charset=utf-8", std::move(sse_body)};
+    }
+
+    return execute_chat_completions_non_streaming(backend_, cfg_, req);
+}
+
+void LocalHttpServer::handle_chat_completions_streaming(
+    const std::string& body,
+    const std::function<bool(const std::string& wire_bytes)>& on_wire_bytes) {
+    auto req_res = parse_chat_request(body, backend_.tokenizer());
+    if (!req_res) {
+        on_wire_bytes(format_http_response(
+            {400, "application/json", error_body(req_res.error().message, "invalid_request_error")}));
+        return;
+    }
+    const auto& req = req_res.value();
+    if (!req.stream) {
+        on_wire_bytes(format_http_response(execute_chat_completions_non_streaming(backend_, cfg_, req)));
+        return;
+    }
+
+    execute_chat_completions_streaming(backend_, cfg_, req, on_wire_bytes);
 }
 
 HttpResponse LocalHttpServer::handle_request(const HttpRequest& req) {
@@ -746,8 +857,10 @@ Result<void> LocalHttpServer::start() {
             if (!running_.load()) break;
             continue;
         }
+#ifdef SO_NOSIGPIPE
         int nosig = 1;
         ::setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
         int nodelay = 1;
         ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
         timeval tv{};
@@ -757,7 +870,12 @@ Result<void> LocalHttpServer::start() {
         auto send_all = [&](const std::string& wire) -> bool {
             size_t sent = 0;
             while (sent < wire.size()) {
-                ssize_t n = ::send(client_fd, wire.data() + sent, wire.size() - sent, 0);
+#ifdef MSG_NOSIGNAL
+                constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+                constexpr int kSendFlags = 0;
+#endif
+                ssize_t n = ::send(client_fd, wire.data() + sent, wire.size() - sent, kSendFlags);
                 if (n <= 0) return false;
                 sent += static_cast<size_t>(n);
             }
@@ -768,8 +886,10 @@ Result<void> LocalHttpServer::start() {
         char buf[4096];
         size_t expected_total = 0;
         size_t hdr_end = std::string::npos;
+        size_t hdr_search_from = 0;
         bool chunked = false;
         bool payload_too_large = false;
+        ChunkedDecoder chunked_decoder(cfg_.max_request_bytes);
         const size_t max_wire_bytes = cfg_.max_request_bytes + kMaxHeaderBytes;
 
         while (raw.size() <= max_wire_bytes) {
@@ -777,12 +897,13 @@ Result<void> LocalHttpServer::start() {
             if (n <= 0) break;
             raw.append(buf, static_cast<size_t>(n));
             if (hdr_end == std::string::npos) {
-                hdr_end = raw.find("\r\n\r\n");
+                hdr_end = raw.find("\r\n\r\n", hdr_search_from);
                 if (hdr_end == std::string::npos) {
                     if (raw.size() > kMaxHeaderBytes) {
                         payload_too_large = true;
                         break;
                     }
+                    hdr_search_from = raw.size() > 3 ? raw.size() - 3 : 0;
                     continue;
                 }
                 std::string_view hdr_block(raw.data(), hdr_end);
@@ -804,11 +925,8 @@ Result<void> LocalHttpServer::start() {
                 }
             }
             if (chunked) {
-                std::string scratch;
-                ChunkedParseState state = try_decode_chunked(
-                    std::string_view(raw.data() + hdr_end + 4, raw.size() - (hdr_end + 4)),
-                    cfg_.max_request_bytes,
-                    scratch);
+                ChunkedParseState state = chunked_decoder.feed(
+                    std::string_view(raw.data() + hdr_end + 4, raw.size() - (hdr_end + 4)));
                 if (state == ChunkedParseState::TooLarge) {
                     payload_too_large = true;
                     break;
@@ -824,6 +942,24 @@ Result<void> LocalHttpServer::start() {
         if (payload_too_large) {
             send_all(format_http_response(
                 {413, "application/json", error_body("Payload exceeds configured limit", "invalid_request_error")}));
+        } else if (chunked && hdr_end != std::string::npos) {
+            if (chunked_decoder.state != ChunkedParseState::Complete) {
+                send_all(format_http_response(
+                    {400, "application/json", error_body("Malformed or incomplete chunked HTTP body", "invalid_request_error")}));
+            } else {
+                size_t first_line_end = raw.find("\r\n");
+                std::istringstream iss(raw.substr(0, first_line_end));
+                HttpRequest parsed_req;
+                std::string raw_path, version;
+                if (!(iss >> parsed_req.method >> raw_path >> version)) {
+                    send_all(format_http_response(
+                        {400, "application/json", error_body("Malformed HTTP request line", "invalid_request_error")}));
+                } else {
+                    parsed_req.path = strip_query_string(raw_path);
+                    parsed_req.body = std::move(chunked_decoder.decoded);
+                    handle_request_streaming(parsed_req, send_all);
+                }
+            }
         } else {
             auto parsed = parse_http_request(raw, cfg_.max_request_bytes);
             if (!parsed) {

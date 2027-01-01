@@ -51,6 +51,7 @@ public:
 
     void* raw_command_buffer() const { return cmd_buf_; }
     void* raw_encoder() const { return encoder_; }
+    void bind_pipeline(void* pso);
 
     uint64_t commit_async();
     uint64_t commit_and_wait();
@@ -62,6 +63,7 @@ private:
     std::shared_ptr<MetalDevice> device_;
     void* cmd_buf_ = nullptr;
     void* encoder_ = nullptr;
+    void* last_pso_ = nullptr;
     double last_gpu_ms_ = 0.0;
     bool committed_ = false;
 };

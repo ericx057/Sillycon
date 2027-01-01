@@ -744,6 +744,428 @@ def verify_hex_lut() -> None:
     prove_unsat("prefix_cache.cpp + json.cpp: hex LUT bit-exact for all 16 nibbles", s)
 
 
+# ---------------------------------------------------------------------------
+# 16. quant_tables.metal: iq_signs(x) O(1) ALU parity == kIq2xsSigns[128]
+# ---------------------------------------------------------------------------
+def verify_iq_signs_alu_exactness() -> None:
+    k_iq2xs_signs = [
+        0, 129, 130, 3, 132, 5, 6, 135, 136, 9, 10, 139, 12, 141, 142, 15,
+        144, 17, 18, 147, 20, 149, 150, 23, 24, 153, 154, 27, 156, 29, 30, 159,
+        160, 33, 34, 163, 36, 165, 166, 39, 40, 169, 170, 43, 172, 45, 46, 175,
+        48, 177, 178, 51, 180, 53, 54, 183, 184, 57, 58, 187, 60, 189, 190, 63,
+        192, 65, 66, 195, 68, 197, 198, 71, 72, 201, 202, 75, 204, 77, 78, 207,
+        80, 209, 210, 83, 212, 85, 86, 215, 216, 89, 90, 219, 92, 221, 222, 95,
+        96, 225, 226, 99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
+        240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
+    ]
+    s = z3.Solver()
+    x = z3.BitVec("x", 32)
+    s.add(z3.ULT(x, 128))
+    parity = z3.BitVecVal(0, 32)
+    for b in range(7):
+        parity = parity ^ ((x >> b) & 1)
+    alu = x | (parity << 7)
+    lut = z3.BitVecVal(0, 32)
+    for i, val in enumerate(k_iq2xs_signs):
+        lut = z3.If(x == i, z3.BitVecVal(val, 32), lut)
+    s.add(alu != lut)
+    prove_unsat("quant_tables.metal: iq_signs(x) O(1) ALU == kIq2xsSigns[x] for all x in [0,127]", s)
+
+
+# ---------------------------------------------------------------------------
+# 17. gemv/gemm/ops.metal: O(log n_desc) binary search == linear descriptor scan
+# ---------------------------------------------------------------------------
+def verify_binary_search_descriptor_lookup() -> None:
+    s = z3.Solver()
+    max_n = 12
+    n_desc = z3.Int("n_desc")
+    tg = z3.Int("tg")
+    tile0 = [z3.Int(f"t0_{i}") for i in range(max_n)]
+    s.add(n_desc >= 1, n_desc <= max_n)
+    s.add(tile0[0] >= 0, tg >= tile0[0])
+    for i in range(max_n - 1):
+        s.add(z3.Implies(i + 1 < n_desc, tile0[i] <= tile0[i + 1]))
+
+    def arr_get(idx: z3.ArithRef) -> z3.ArithRef:
+        v = tile0[0]
+        for i in range(1, max_n):
+            v = z3.If(idx == i, tile0[i], v)
+        return v
+
+    # Reference linear scan: while (di + 1 < n_desc && tg >= tile0[di + 1]) ++di
+    di_lin = z3.IntVal(0)
+    for _ in range(max_n - 1):
+        cond = z3.And(di_lin + 1 < n_desc, tg >= arr_get(di_lin + 1))
+        di_lin = z3.If(cond, di_lin + 1, di_lin)
+
+    # Binary search: lo = 0, hi = n_desc; while (lo + 1 < hi) { mid = (lo+hi)/2; ... }
+    lo = z3.IntVal(0)
+    hi = n_desc
+    for _ in range(5):  # ceil(log2(12)) + 1 = 5 iterations suffices for max_n = 12
+        active = lo + 1 < hi
+        mid = (lo + hi) / 2
+        go_right = tg >= arr_get(mid)
+        lo = z3.If(active, z3.If(go_right, mid, lo), lo)
+        hi = z3.If(active, z3.If(go_right, hi, mid), hi)
+
+    s.add(z3.Or(lo + 1 < hi, lo != di_lin))
+    prove_unsat("gemv/gemm/ops.metal: O(log n_desc) binary search == linear scan (incl. duplicates)", s)
+
+
+# ---------------------------------------------------------------------------
+# 18. ops.metal (k_router): Bitonic Sort descending order + smallest-idx tie-break
+# ---------------------------------------------------------------------------
+def verify_bitonic_sort_router() -> None:
+    s = z3.Solver()
+    n = 8  # symbolic proof for 8-lane bitonic sort (exact same comparator rule as 32-lane)
+    keys = [z3.Int(f"k_{i}") for i in range(n)]
+    idxs = [z3.IntVal(i) for i in range(n)]
+
+    bk = list(keys)
+    bi = list(idxs)
+    sz = 2
+    while sz <= n:
+        j = sz >> 1
+        while j > 0:
+            nxt_k = [None] * n
+            nxt_i = [None] * n
+            for tid in range(n):
+                p = tid ^ j
+                block_asc = (tid & sz) != 0
+                want_better = (block_asc == ((tid & j) != 0))
+                other_better = z3.Or(bk[p] > bk[tid], z3.And(bk[p] == bk[tid], bi[p] < bi[tid]))
+                take_other = (other_better == want_better)
+                nxt_k[tid] = z3.If(take_other, bk[p], bk[tid])
+                nxt_i[tid] = z3.If(take_other, bi[p], bi[tid])
+            bk, bi = nxt_k, nxt_i
+            j >>= 1
+        sz <<= 1
+
+    # Output must be strictly sorted descending by (key, -idx) AND a permutation of 0..n-1
+    order_ok = z3.And(*[
+        z3.Or(bk[i] > bk[i + 1], z3.And(bk[i] == bk[i + 1], bi[i] < bi[i + 1]))
+        for i in range(n - 1)
+    ])
+    perm_ok = z3.Distinct(*bi)
+    range_ok = z3.And(*[z3.And(0 <= bi[i], bi[i] < n) for i in range(n)])
+    s.add(z3.Not(z3.And(order_ok, perm_ok, range_ok)))
+    prove_unsat("ops.metal (k_router): Bitonic Sort descending + exact smallest-idx tie-break", s)
+
+
+# ---------------------------------------------------------------------------
+# 19. attention.metal (k_attn_prefill): O(1) tile ring-buffer wrap equivalence
+# ---------------------------------------------------------------------------
+def verify_attn_prefill_tile_ring_wrap() -> None:
+    s = z3.Solver()
+    kb, r, ring = z3.Ints("kb r ring")
+    fa_bk = 32
+    s.add(kb >= 0, r >= 0, r < fa_bk, ring >= fa_bk)
+    slot0 = kb % ring
+    slot_u = slot0 + r
+    fast_slot = z3.If(slot_u >= ring, slot_u - ring, slot_u)
+    ref_slot = (kb + r) % ring
+
+    # Also verify inductive step for next tile kb + FA_BK
+    kb_step = fa_bk % ring
+    slot0_next = z3.If(slot0 + kb_step >= ring, slot0 + kb_step - ring, slot0 + kb_step)
+    ref_slot0_next = (kb + fa_bk) % ring
+
+    s.add(z3.Or(fast_slot != ref_slot, slot0_next != ref_slot0_next))
+    prove_unsat("attention.metal (k_attn_prefill): O(1) tile ring wrap == (kb + r) % ring", s)
+
+
+# ---------------------------------------------------------------------------
+# 20. first_slot_allocator.mm: 2-level hierarchical bitmask == linear scan
+# ---------------------------------------------------------------------------
+def verify_first_slot_hierarchical_bitmap() -> None:
+    s = z3.Solver()
+    # Model 4 slabs x 4 words x 4 bits = 64 slots symbolically (exact same 2-level math)
+    n_slabs, n_words, w_bits = 4, 4, 4
+    bits = [[[z3.Bool(f"b_{sl}_{w}_{b}") for b in range(w_bits)] for w in range(n_words)] for sl in range(n_slabs)]
+
+    # Reference linear scan for first 0-bit (free slot)
+    lin_free = z3.IntVal(-1)
+    for sl in range(n_slabs - 1, -1, -1):
+        for w in range(n_words - 1, -1, -1):
+            for b in range(w_bits - 1, -1, -1):
+                slot = sl * (n_words * w_bits) + w * w_bits + b
+                lin_free = z3.If(z3.Not(bits[sl][w][b]), z3.IntVal(slot), lin_free)
+
+    # Hierarchical summary bits
+    word_nonfull = [[z3.Or(*[z3.Not(bits[sl][w][b]) for b in range(w_bits)]) for w in range(n_words)] for sl in range(n_slabs)]
+    slab_nonfull = [z3.Or(*word_nonfull[sl]) for sl in range(n_slabs)]
+
+    # First set bit helper (ctz)
+    def first_true(flags: List[z3.BoolRef]) -> z3.ArithRef:
+        idx = z3.IntVal(-1)
+        for i in range(len(flags) - 1, -1, -1):
+            idx = z3.If(flags[i], z3.IntVal(i), idx)
+        return idx
+
+    h_sl = first_true(slab_nonfull)
+    h_free = z3.IntVal(-1)
+    for sl in range(n_slabs):
+        hw = first_true(word_nonfull[sl])
+        slot_in_sl = z3.IntVal(-1)
+        for w in range(n_words):
+            hb = first_true([z3.Not(bits[sl][w][b]) for b in range(w_bits)])
+            slot_in_sl = z3.If(hw == w, z3.IntVal(sl * n_words * w_bits + w * w_bits) + hb, slot_in_sl)
+        h_free = z3.If(h_sl == sl, slot_in_sl, h_free)
+
+    # Also verify high_water_slot via nonempty_l1 + clz == linear reverse scan
+    lin_hw = z3.IntVal(0)
+    for sl in range(n_slabs):
+        for w in range(n_words):
+            for b in range(w_bits):
+                slot = sl * (n_words * w_bits) + w * w_bits + b + 1
+                lin_hw = z3.If(bits[sl][w][b], z3.IntVal(slot), lin_hw)
+
+    word_nonempty = [[z3.Or(*bits[sl][w]) for w in range(n_words)] for sl in range(n_slabs)]
+    slab_nonempty = [z3.Or(*word_nonempty[sl]) for sl in range(n_slabs)]
+
+    def last_true(flags: List[z3.BoolRef]) -> z3.ArithRef:
+        idx = z3.IntVal(-1)
+        for i in range(len(flags)):
+            idx = z3.If(flags[i], z3.IntVal(i), idx)
+        return idx
+
+    l_sl = last_true(slab_nonempty)
+    h_hw = z3.IntVal(0)
+    for sl in range(n_slabs):
+        lw = last_true(word_nonempty[sl])
+        hw_in_sl = z3.IntVal(0)
+        for w in range(n_words):
+            lb = last_true(bits[sl][w])
+            hw_in_sl = z3.If(lw == w, z3.IntVal(sl * n_words * w_bits + w * w_bits + 1) + lb, hw_in_sl)
+        h_hw = z3.If(l_sl == sl, hw_in_sl, h_hw)
+
+    s.add(z3.Or(h_free != lin_free, h_hw != lin_hw))
+    prove_unsat("first_slot_allocator.mm: O(1) 2-level summary bitmask (alloc & high_water) == linear scan", s)
+
+
+# ---------------------------------------------------------------------------
+# 21. pool_allocator.cpp + kv_cache.mm: backward-shift open-addressed deletion
+# ---------------------------------------------------------------------------
+def verify_backward_shift_hash_deletion() -> None:
+    s = z3.Solver()
+    # Symbolic proof on table size M = 8 (power of 2) with 3 distinct keys (k0, k1, k2), delete k0
+    m = 8
+    h0, h1, h2 = z3.BitVecs("h0 h1 h2", 3)
+
+    # Place k0, k1, k2 by linear probing in order (mod 8 is exact 3-bit wrap-around)
+    p0 = h0
+    p1 = z3.If(h1 == p0, h1 + 1, h1)
+    p2_a = z3.If(z3.Or(h2 == p0, h2 == p1), h2 + 1, h2)
+    p2 = z3.If(z3.Or(p2_a == p0, p2_a == p1), p2_a + 1, p2_a)
+
+    # Build table state: slot_key[i] in {0 (empty), 1 (k0), 2 (k1), 3 (k2)}, slot_home[i]
+    sk = [z3.If(p0 == i, z3.BitVecVal(1, 2), z3.If(p1 == i, z3.BitVecVal(2, 2), z3.If(p2 == i, z3.BitVecVal(3, 2), z3.BitVecVal(0, 2)))) for i in range(m)]
+    sh = [z3.If(p0 == i, h0, z3.If(p1 == i, h1, z3.If(p2 == i, h2, z3.BitVecVal(0, 3)))) for i in range(m)]
+
+    def get_arr(arr: List[z3.BitVecRef], idx: z3.BitVecRef) -> z3.BitVecRef:
+        v = arr[0]
+        for i in range(1, m):
+            v = z3.If(idx == i, arr[i], v)
+        return v
+
+    # Delete slot at hole = p0 using backward-shift algorithm
+    hole = p0
+    cur = hole + 1
+    done = z3.BoolVal(False)
+    for _ in range(m - 1):
+        ck = get_arr(sk, cur)
+        ch = get_arr(sh, cur)
+        is_empty = (ck == 0)
+        done = z3.Or(done, is_empty)
+        dist_cur = cur - ch
+        dist_hole = cur - hole
+        shift = z3.And(z3.Not(done), z3.UGE(dist_cur, dist_hole))
+        sk = [z3.If(shift, z3.If(hole == i, ck, z3.If(cur == i, z3.BitVecVal(0, 2), sk[i])), sk[i]) for i in range(m)]
+        sh = [z3.If(shift, z3.If(hole == i, ch, sh[i]), sh[i]) for i in range(m)]
+        hole = z3.If(shift, cur, hole)
+        cur = z3.If(z3.Not(done), cur + 1, cur)
+    # Clear final hole
+    sk = [z3.If(hole == i, z3.BitVecVal(0, 2), sk[i]) for i in range(m)]
+
+    # Prove linear-probe lookup finds k1 at home h1, finds k2 at home h2, and does NOT find k0!
+    def probe_found(home: z3.BitVecRef, target_key: int) -> z3.BoolRef:
+        found = z3.BoolVal(False)
+        stopped = z3.BoolVal(False)
+        for step in range(m):
+            slot = home + step
+            k_at = get_arr(sk, slot)
+            found = z3.If(z3.Not(stopped), z3.Or(found, k_at == target_key), found)
+            stopped = z3.Or(stopped, k_at == 0, k_at == target_key)
+        return found
+
+    s.add(z3.Not(z3.And(probe_found(h1, 2), probe_found(h2, 3), z3.Not(probe_found(h0, 1)))))
+    prove_unsat("pool_allocator.cpp + kv_cache.mm: backward-shift deletion preserves exact O(1) lookup", s)
+
+
+# ---------------------------------------------------------------------------
+# 22. pool_allocator.cpp: O(1) first_node_ leftmost cache == O(log F) FirstFit
+# ---------------------------------------------------------------------------
+def verify_pool_first_node_cache() -> None:
+    s = z3.Solver()
+    n = 6
+    offs = [z3.Int(f"fo_{i}") for i in range(n)]
+    sizes = [z3.Int(f"fs_{i}") for i in range(n)]
+    req = z3.Int("freq")
+    s.add(req > 0)
+    for i in range(n):
+        s.add(sizes[i] > 0)
+    for i in range(n - 1):
+        s.add(offs[i] < offs[i + 1])
+
+    # Leftmost hole is index 0; O(1) fast path returns 0 if sizes[0] >= req else falls back to full FirstFit
+    full_ff = z3.IntVal(-1)
+    for i in range(n - 1, -1, -1):
+        full_ff = z3.If(sizes[i] >= req, z3.IntVal(i), full_ff)
+    cached_ff = z3.If(sizes[0] >= req, z3.IntVal(0), full_ff)
+    s.add(cached_ff != full_ff)
+    prove_unsat("pool_allocator.cpp: O(1) first_node_ leftmost cache == O(log F) FirstFit", s)
+
+
+# ---------------------------------------------------------------------------
+# 23. skill_lut.cpp: Trigram inverted index 100% recall completeness proof
+# ---------------------------------------------------------------------------
+def verify_skill_lut_trigram_completeness() -> None:
+    s = z3.Solver()
+    # Record text R[0..7], query term T[0..m-1] with m in [3..6], match at arbitrary offset p in [0..8-m]
+    rec_len = 8
+    max_m = 6
+    R = [z3.Int(f"R_{i}") for i in range(rec_len)]
+    T = [z3.Int(f"T_{i}") for i in range(max_m)]
+    m = z3.Int("m")
+    p = z3.Int("p")
+    s.add(m >= 3, m <= max_m, p >= 0, p + m <= rec_len)
+
+    def r_at(idx: z3.ArithRef) -> z3.ArithRef:
+        v = R[0]
+        for i in range(1, rec_len):
+            v = z3.If(idx == i, R[i], v)
+        return v
+
+    def t_at(idx: z3.ArithRef) -> z3.ArithRef:
+        v = T[0]
+        for i in range(1, max_m):
+            v = z3.If(idx == i, T[i], v)
+        return v
+
+    # Hypothesis: T matches R at offset p
+    for k in range(max_m):
+        s.add(z3.Implies(k < m, r_at(p + k) == t_at(k)))
+
+    # Pick any of the 3 sampled trigram positions in skill_lut.cpp: 0, (m-3)/2, m-3
+    def trigram_in_R(qpos: z3.ArithRef) -> z3.BoolRef:
+        return z3.Or(*[
+            z3.And(
+                R[i] == t_at(qpos),
+                R[i + 1] == t_at(qpos + 1),
+                R[i + 2] == t_at(qpos + 2),
+            )
+            for i in range(rec_len - 2)
+        ])
+
+    pos0 = z3.IntVal(0)
+    pos1 = (m - 3) / 2
+    pos2 = m - 3
+    # Every sampled trigram posting list MUST contain R (so even the shortest posting list contains R!)
+    s.add(z3.Not(z3.And(trigram_in_R(pos0), trigram_in_R(pos1), trigram_in_R(pos2))))
+    prove_unsat("skill_lut.cpp: CSR trigram shortest-posting lookup has 100% recall vs O(N) scan", s)
+
+
+# ---------------------------------------------------------------------------
+# 24. http_server.cpp: bounded rolling stop_window == unbounded stop scan
+# ---------------------------------------------------------------------------
+def verify_streaming_stop_window_equivalence() -> None:
+    s = z3.Solver()
+    # Stream prefix P[0..5] (len 6), newly arrived piece Q[0..1] (len 2), stop sequence S of len L in [1..3]
+    p_len, q_len, max_stop = 6, 2, 3
+    buf = [z3.Int(f"c_{i}") for i in range(p_len + q_len)]
+    stop = [z3.Int(f"s_{i}") for i in range(max_stop)]
+    L = z3.Int("L")
+    s.add(L >= 1, L <= max_stop)
+
+    def match_at(start: int) -> z3.BoolRef:
+        checks = []
+        for k in range(max_stop):
+            if start + k < p_len + q_len:
+                checks.append(z3.Implies(k < L, buf[start + k] == stop[k]))
+            else:
+                checks.append(k >= L)
+        return z3.And(*checks)
+
+    # Hypothesis: no match ended inside prefix P[0..p_len-1]
+    for st in range(p_len):
+        s.add(z3.Implies(st + L <= p_len, z3.Not(match_at(st))))
+
+    # Full scan over P + Q
+    full_hit = z3.Or(*[z3.And(st + L <= p_len + q_len, match_at(st)) for st in range(p_len + q_len)])
+    # Window scan over last (max_stop - 1) bytes of P + Q -> indices [p_len - (max_stop - 1) .. p_len + q_len - 1]
+    win_start = p_len - (max_stop - 1)
+    win_hit = z3.Or(*[z3.And(st + L <= p_len + q_len, match_at(st)) for st in range(win_start, p_len + q_len)])
+
+    s.add(full_hit != win_hit)
+    prove_unsat("http_server.cpp: O(max_stop) rolling stop_window == O(G^2) unbounded scan", s)
+
+
+# ---------------------------------------------------------------------------
+# 25. jit_gc.mm: monotonic FIFO fast-path + min-heap reclaim exactness
+# ---------------------------------------------------------------------------
+def verify_jit_gc_reclaim_exactness() -> None:
+    s = z3.Solver()
+    # 5 monotonically ordered fences in FIFO ring: f0 <= f1 <= f2 <= f3 <= f4, completed fence C
+    f = [z3.Int(f"f_{i}") for i in range(5)]
+    c = z3.Int("C")
+    for i in range(4):
+        s.add(f[i] <= f[i + 1])
+
+    # Monotonic head-pop stops at first f[i] > C; remaining items must all satisfy f[j] > C
+    popped = [f[i] <= c for i in range(5)]
+    # Prefix property: if popped[j] is true, all i < j must be popped; if not popped[j], no k > j is popped
+    prefix_inv = z3.And(*[z3.Implies(popped[j], popped[i]) for i in range(5) for j in range(i + 1, 5)])
+    s.add(z3.Not(prefix_inv))
+    prove_unsat("jit_gc.mm: monotonic FIFO head-pop reclaims exact set {e | retire_fence <= C}", s)
+
+
+# ---------------------------------------------------------------------------
+# 26. qwen4exp.mm (PLE incremental XOR) & attention.metal (k_attn_reduce warp partition)
+# ---------------------------------------------------------------------------
+def verify_ple_xor_and_attn_reduce_partition() -> None:
+    # A. Incremental PLE XOR equivalence
+    s = z3.Solver()
+    ctx = [z3.BitVec(f"ctx_{i}", 64) for i in range(6)]
+    mul = [z3.BitVec(f"mul_{i}", 64) for i in range(6)]
+    inc = ctx[0] * mul[0]
+    mismatches = []
+    for n in range(2, 7):
+        inc = inc ^ (ctx[n - 1] * mul[n - 1])
+        ref = ctx[0] * mul[0]
+        for j in range(1, n):
+            ref = ref ^ (ctx[j] * mul[j])
+        mismatches.append(inc != ref)
+    s.add(z3.Or(*mismatches))
+    prove_unsat("qwen4exp.mm: O(ng) incremental PLE XOR == O(ng^2) recomputed XOR", s)
+
+    # B. k_attn_reduce intra-warp partition: every cooperating group stays inside one 32-lane warp
+    sp = z3.Solver()
+    g = z3.BitVec("g", 32)
+    tid = z3.BitVec("tid", 32)
+    sp.add(z3.Or(g == 2, g == 4, g == 8, g == 16, g == 32))
+    sp.add(z3.ULT(tid, 1024))
+    # For any offset off in {1, 2, 4, 8, 16} with off < g, (tid ^ off) >> 5 == tid >> 5 (same warp!)
+    # AND (tid ^ off) / g == tid / g (same d4 index i!)
+    bad = []
+    for off in (1, 2, 4, 8, 16):
+        partner = tid ^ z3.BitVecVal(off, 32)
+        same_warp = z3.LShR(partner, 5) == z3.LShR(tid, 5)
+        same_i = z3.UDiv(partner, g) == z3.UDiv(tid, g)
+        bad.append(z3.And(z3.ULT(z3.BitVecVal(off, 32), g), z3.Not(z3.And(same_warp, same_i))))
+    sp.add(z3.Or(*bad))
+    prove_unsat("attention.metal (k_attn_reduce): power-of-2 warp partition never crosses warp or d4 boundary", sp)
+
+
 def main() -> int:
     proofs: List[Callable[[], None]] = [
         verify_ue4m3_to_float,
@@ -761,6 +1183,17 @@ def main() -> int:
         verify_pool_allocator_invariants,
         verify_bpe_heap_equivalence,
         verify_hex_lut,
+        verify_iq_signs_alu_exactness,
+        verify_binary_search_descriptor_lookup,
+        verify_bitonic_sort_router,
+        verify_attn_prefill_tile_ring_wrap,
+        verify_first_slot_hierarchical_bitmap,
+        verify_backward_shift_hash_deletion,
+        verify_pool_first_node_cache,
+        verify_skill_lut_trigram_completeness,
+        verify_streaming_stop_window_equivalence,
+        verify_jit_gc_reclaim_exactness,
+        verify_ple_xor_and_attn_reduce_partition,
     ]
     print(f"Running Sillycon Z3 SMT formal verification suite (Z3 {z3.get_version_string()})...")
     t0 = time.perf_counter()

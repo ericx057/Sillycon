@@ -85,6 +85,31 @@ struct KernelSpec {
     bool normalize_probe = true;
     std::vector<FusionOpKind> fusion_ops;
 
+    [[nodiscard]] bool operator==(const KernelSpec& o) const noexcept {
+        return kind == o.kind &&
+               quant_mode == o.quant_mode &&
+               quant_mode_b == o.quant_mode_b &&
+               quant_mode_c == o.quant_mode_c &&
+               scale_format == o.scale_format &&
+               scale_format_b == o.scale_format_b &&
+               scale_format_c == o.scale_format_c &&
+               group_size == o.group_size &&
+               group_size_b == o.group_size_b &&
+               group_size_c == o.group_size_c &&
+               head_dim == o.head_dim &&
+               tile_m == o.tile_m &&
+               tile_n == o.tile_n &&
+               tile_k == o.tile_k &&
+               batch_m == o.batch_m &&
+               page_size == o.page_size &&
+               kv_dtype == o.kv_dtype &&
+               epilogue == o.epilogue &&
+               has_bias == o.has_bias &&
+               qk_norm == o.qk_norm &&
+               normalize_probe == o.normalize_probe &&
+               fusion_ops == o.fusion_ops;
+    }
+
     [[nodiscard]] std::string cache_key() const;
     [[nodiscard]] uint64_t fast_key() const noexcept;
 };
@@ -122,19 +147,20 @@ public:
     Result<void> flush_archive() const;
 
 private:
-    static constexpr uint32_t kFastTableSize = 256;
-    static constexpr uint32_t kFastTableMask = kFastTableSize - 1;
     struct FastPsoSlot {
-        uint64_t key = 0;
+        uint64_t hash = 0;  // 0 == empty
         void* pso = nullptr;
+        KernelSpec spec;
     };
+
+    void insert_fast_pso_locked(uint64_t hash, const KernelSpec& spec, void* pso);
 
     std::shared_ptr<MetalDevice> device_;
     std::string archive_path_;
     void* binary_archive_ = nullptr;
-    FastPsoSlot fast_table_[kFastTableSize];
+    std::vector<FastPsoSlot> fast_table_;
+    size_t fast_count_ = 0;
     std::unordered_map<std::string, CompiledPipeline> cache_;
-    std::unordered_map<uint64_t, void*> fast_pso_cache_;
     CompilerStats stats_;
     mutable std::mutex mu_;
 };

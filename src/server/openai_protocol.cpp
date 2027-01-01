@@ -20,6 +20,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <unordered_map>
 
 namespace sillycon::server_detail {
 
@@ -162,6 +163,28 @@ std::string format_inkling2_prompt(
     };
 
     bool effort_emitted = false;
+    bool tool_id_index_built = false;
+    std::unordered_map<std::string_view, std::string_view> tool_id_to_name;
+    auto ensure_tool_id_index = [&]() {
+        if (tool_id_index_built) return;
+        tool_id_index_built = true;
+        for (const auto& prev : messages) {
+            if (!prev.is_object()) continue;
+            const auto* pr = prev.find("role");
+            const auto* ptcs = prev.find("tool_calls");
+            if (!pr || !pr->is_string() || pr->as_string() != "assistant" || !ptcs || !ptcs->is_array()) continue;
+            for (const auto& tc : ptcs->as_array()) {
+                const auto* id = tc.find("id");
+                const auto* fn = tc.find("function");
+                if (id && id->is_string() && fn && fn->is_object()) {
+                    if (const auto* fn_name = fn->find("name"); fn_name && fn_name->is_string()) {
+                        tool_id_to_name.emplace(id->as_string(), fn_name->as_string());
+                    }
+                }
+            }
+        }
+    };
+
     for (const auto& m : messages) {
         if (!m.is_object()) continue;
         const auto* role_v = m.find("role");
@@ -183,20 +206,9 @@ std::string format_inkling2_prompt(
             if (const auto* name = m.find("name"); name && name->is_string() && !name->as_string().empty()) {
                 rtok += name->as_string();
             } else if (const auto* tcid = m.find("tool_call_id"); tcid && tcid->is_string()) {
-                for (const auto& prev : messages) {
-                    if (!prev.is_object()) continue;
-                    const auto* pr = prev.find("role");
-                    const auto* ptcs = prev.find("tool_calls");
-                    if (!pr || !pr->is_string() || pr->as_string() != "assistant" || !ptcs || !ptcs->is_array()) continue;
-                    for (const auto& tc : ptcs->as_array()) {
-                        const auto* id = tc.find("id");
-                        const auto* fn = tc.find("function");
-                        if (id && id->is_string() && id->as_string() == tcid->as_string() && fn && fn->is_object()) {
-                            if (const auto* fn_name = fn->find("name"); fn_name && fn_name->is_string()) {
-                                rtok += fn_name->as_string();
-                            }
-                        }
-                    }
+                ensure_tool_id_index();
+                if (auto it = tool_id_to_name.find(tcid->as_string()); it != tool_id_to_name.end()) {
+                    rtok.append(it->second.data(), it->second.size());
                 }
             }
         } else {
@@ -370,15 +382,24 @@ Result<ParsedChatRequest> parse_chat_request(const std::string& body, const Toke
         tool_choice_none = true;
     }
 
+    ChatTemplateKind tmpl = detect_chat_template(tokenizer);
     std::string tools_block;
     if (!tool_choice_none) {
         if (const auto* tools = obj.find("tools"); tools && tools->is_array() && !tools->as_array().empty()) {
-            tools_block = build_tools_instruction(tools->as_array());
-            req.tools_enabled = !tools_block.empty();
+            if (tmpl == ChatTemplateKind::Inkling2) {
+                for (const auto& tool : tools->as_array()) {
+                    if (tool.is_object()) {
+                        req.tools_enabled = true;
+                        break;
+                    }
+                }
+            } else {
+                tools_block = build_tools_instruction(tools->as_array());
+                req.tools_enabled = !tools_block.empty();
+            }
         }
     }
 
-    ChatTemplateKind tmpl = detect_chat_template(tokenizer);
     if (tmpl == ChatTemplateKind::Inkling2) {
         req.is_inkling2 = true;
         if (auto id = tokenizer.token_id("<|content_model_end_sampling|>")) {
@@ -543,19 +564,46 @@ Inkling2ParsedOutput parse_inkling2_output(const std::string& raw) {
     constexpr std::string_view kEndSampling = "<|content_model_end_sampling|>";
 
     Inkling2ParsedOutput out;
-    std::string text = raw;
-    if (size_t es = text.find(kEndSampling); es != std::string::npos) {
-        text.resize(es);
+    std::string_view sv(raw);
+    if (size_t es = sv.find(kEndSampling); es != std::string_view::npos) {
+        sv = sv.substr(0, es);
     }
 
     size_t pos = 0;
-    while (pos < text.size()) {
-        size_t next_text = text.find(kTextTag, pos);
-        size_t next_think = text.find(kThinkTag, pos);
-        size_t next_tool = text.find(kToolTag, pos);
-        size_t next_tag = std::min({next_text, next_think, next_tool});
-        if (next_tag == std::string::npos) {
-            std::string tail = text.substr(pos);
+    while (pos < sv.size()) {
+        // Single-pass O(L) scan for the earliest of kTextTag / kThinkTag / kToolTag.
+        size_t next_tag = std::string_view::npos;
+        size_t tag_len = 0;
+        enum class Kind { Text, Think, Tool } kind = Kind::Text;
+
+        size_t scan = pos;
+        while (scan < sv.size()) {
+            size_t marker = sv.find("<|", scan);
+            if (marker == std::string_view::npos) break;
+            std::string_view rem = sv.substr(marker);
+            if (rem.starts_with(kTextTag)) {
+                next_tag = marker;
+                tag_len = kTextTag.size();
+                kind = Kind::Text;
+                break;
+            }
+            if (rem.starts_with(kThinkTag)) {
+                next_tag = marker;
+                tag_len = kThinkTag.size();
+                kind = Kind::Think;
+                break;
+            }
+            if (rem.starts_with(kToolTag)) {
+                next_tag = marker;
+                tag_len = kToolTag.size();
+                kind = Kind::Tool;
+                break;
+            }
+            scan = marker + 2;
+        }
+
+        if (next_tag == std::string_view::npos) {
+            std::string tail(sv.substr(pos));
             if (size_t mt = tail.find(kModelTag); mt != std::string::npos) {
                 tail.erase(mt, kModelTag.size());
             }
@@ -566,23 +614,17 @@ Inkling2ParsedOutput parse_inkling2_output(const std::string& raw) {
             break;
         }
 
-        size_t tag_len = 0;
-        enum class Kind { Text, Think, Tool } kind = Kind::Text;
-        if (next_tag == next_text) { tag_len = kTextTag.size(); kind = Kind::Text; }
-        else if (next_tag == next_think) { tag_len = kThinkTag.size(); kind = Kind::Think; }
-        else { tag_len = kToolTag.size(); kind = Kind::Tool; }
-
         size_t body_start = next_tag + tag_len;
-        size_t body_end = text.find(kEndMsg, body_start);
-        std::string payload = (body_end == std::string::npos)
-            ? text.substr(body_start)
-            : text.substr(body_start, body_end - body_start);
-        pos = (body_end == std::string::npos) ? text.size() : body_end + kEndMsg.size();
+        size_t body_end = sv.find(kEndMsg, body_start);
+        std::string_view payload = (body_end == std::string_view::npos)
+            ? sv.substr(body_start)
+            : sv.substr(body_start, body_end - body_start);
+        pos = (body_end == std::string_view::npos) ? sv.size() : body_end + kEndMsg.size();
 
         if (kind == Kind::Text) {
-            out.content += payload;
+            out.content.append(payload.data(), payload.size());
         } else if (kind == Kind::Think) {
-            out.reasoning += payload;
+            out.reasoning.append(payload.data(), payload.size());
         } else {
             auto parsed = parse_json(trim_ascii(payload));
             if (parsed && parsed.value().is_object()) {

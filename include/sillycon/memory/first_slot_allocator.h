@@ -61,6 +61,7 @@ public:
     Result<SlotHandle> allocate_first_slot(uint64_t epoch = 0);
     Result<std::vector<SlotHandle>> allocate_contiguous(uint32_t count, uint64_t epoch = 0);
     bool free_slot(uint32_t slot_id, uint64_t epoch = 0);
+    size_t free_slots_batch(const uint32_t* slot_ids, size_t count, uint64_t epoch = 0);
     size_t purge_idle_tail_slabs(uint64_t current_epoch, uint64_t grace_epochs);
 
     [[nodiscard]] SlotHandle resolve(uint32_t slot_id) const;
@@ -72,6 +73,9 @@ private:
     struct Slab {
         MetalBuffer buffer;
         std::vector<uint64_t> bitmap;
+        // L1 summary bitmasks: bit w == 1 iff bitmap[w] has a free bit / has a used bit.
+        std::vector<uint64_t> nonfull_l1;
+        std::vector<uint64_t> nonempty_l1;
         uint32_t active_count = 0;
         uint64_t last_active_epoch = 0;
         bool purged = false;
@@ -80,15 +84,21 @@ private:
     Result<void> grow_slab_locked(uint64_t epoch);
     Result<void> ensure_slab_resident_locked(Slab& slab, uint64_t epoch);
     SlotHandle make_handle_locked(uint32_t slab_idx, uint32_t local_slot) const;
+    bool free_slot_locked(uint32_t slot_id, uint64_t epoch);
+    void set_slab_nonfull_bit(uint32_t slab_idx, bool has_free);
+    void update_word_summaries(Slab& slab, uint32_t w) const noexcept;
+    uint32_t find_first_nonfull_slab_locked() const noexcept;
 
     std::shared_ptr<MetalDevice> device_;
     size_t slot_bytes_;
     uint32_t slots_per_slab_;
+    uint64_t last_word_valid_mask_;
     size_t slab_bytes_;
     size_t max_budget_bytes_;
     size_t active_slots_ = 0;
     size_t peak_slots_ = 0;
-    uint32_t first_nonfull_slab_ = 0;
+    size_t purged_slabs_ = 0;
+    std::vector<uint64_t> nonfull_slabs_;
     std::deque<Slab> slabs_;
     mutable std::mutex mu_;
 };

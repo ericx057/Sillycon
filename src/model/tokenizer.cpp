@@ -76,6 +76,118 @@ std::string_view gpt2_transform_view(std::string_view piece, bool uses_gpt2_byte
 
 }  // namespace
 
+struct Tokenizer::EncodeScratch {
+    struct Sym {
+        uint32_t off;
+        uint32_t len;
+        int32_t prev;
+        int32_t next;
+        uint32_t ver;
+        bool alive;
+    };
+
+    struct MergeCand {
+        uint32_t rank;
+        uint32_t off;
+        int32_t left;
+        uint32_t left_ver;
+        uint32_t right_ver;
+    };
+
+    std::string piece_buf;
+    std::vector<Sym> syms;
+    std::vector<MergeCand> heap_buf;
+};
+
+void Tokenizer::build_vocab_table() {
+    vocab_table_.clear();
+    if (id_to_token_.empty()) return;
+
+    size_t slots = 16;
+    while (slots < id_to_token_.size() * 2) slots <<= 1;
+    vocab_table_.assign(slots, VocabSlot{});
+    const size_t mask = slots - 1;
+
+    for (uint32_t id = 0; id < id_to_token_.size(); ++id) {
+        const std::string& tok = id_to_token_[id];
+        if (tok.empty()) continue;
+        const uint64_t h = fnv1a_str(tok);
+        size_t idx = static_cast<size_t>(h) & mask;
+        while (vocab_table_[idx].hash != 0) {
+            if (vocab_table_[idx].hash == h && id_to_token_[vocab_table_[idx].id] == tok) {
+                vocab_table_[idx].id = id;
+                goto next_tok;
+            }
+            idx = (idx + 1) & mask;
+        }
+        vocab_table_[idx].hash = h;
+        vocab_table_[idx].id = id;
+    next_tok:;
+    }
+}
+
+void Tokenizer::build_decoded_lut() {
+    decoded_arena_.clear();
+    decoded_spans_.resize(id_to_token_.size());
+    size_t total_est = 0;
+    for (const auto& s : id_to_token_) total_est += s.size();
+    decoded_arena_.reserve(total_est);
+
+    for (uint32_t id = 0; id < id_to_token_.size(); ++id) {
+        const uint32_t off = static_cast<uint32_t>(decoded_arena_.size());
+        const std::string& s = id_to_token_[id];
+        const size_t n = s.size();
+        const char* data = s.data();
+        size_t chunk_start = 0;
+        for (size_t i = 0; i < n;) {
+            const unsigned char c = static_cast<unsigned char>(data[i]);
+            if (uses_gpt2_bytes_ && c == 0xC4u && i + 1 < n) {
+                const unsigned char c1 = static_cast<unsigned char>(data[i + 1]);
+                char rep = 0;
+                if (c1 == 0xA0u) rep = ' ';
+                else if (c1 == 0x8Au) rep = '\n';
+                else if (c1 == 0x89u) rep = '\t';
+                else if (c1 == 0x8Du) rep = '\r';
+                if (rep != 0) {
+                    if (i > chunk_start) decoded_arena_.append(data + chunk_start, i - chunk_start);
+                    decoded_arena_.push_back(rep);
+                    i += 2;
+                    chunk_start = i;
+                    continue;
+                }
+            } else if (c == 0xE2u && i + 2 < n &&
+                       static_cast<unsigned char>(data[i + 1]) == 0x96u &&
+                       static_cast<unsigned char>(data[i + 2]) == 0x81u) {
+                if (i > chunk_start) decoded_arena_.append(data + chunk_start, i - chunk_start);
+                decoded_arena_.push_back(' ');
+                i += 3;
+                chunk_start = i;
+                continue;
+            }
+            ++i;
+        }
+        if (chunk_start < n) {
+            decoded_arena_.append(data + chunk_start, n - chunk_start);
+        }
+        decoded_spans_[id] = DecodedSpan{off, static_cast<uint32_t>(decoded_arena_.size() - off)};
+    }
+}
+
+std::optional<uint32_t> Tokenizer::find_token_id(std::string_view sv) const noexcept {
+    if (vocab_table_.empty() || sv.empty()) return std::nullopt;
+    const uint64_t h = fnv1a_str(sv);
+    const size_t mask = vocab_table_.size() - 1;
+    size_t idx = static_cast<size_t>(h) & mask;
+    while (vocab_table_[idx].hash != 0) {
+        const VocabSlot& sl = vocab_table_[idx];
+        if (sl.hash == h && id_to_token_[sl.id] == sv) {
+            return sl.id;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return std::nullopt;
+}
+
 void Tokenizer::build_merge_table(const std::vector<std::string>& merges) {
     merge_arena_.clear();
     merge_table_.clear();
@@ -115,13 +227,68 @@ void Tokenizer::build_merge_table(const std::vector<std::string>& merges) {
 }
 
 void Tokenizer::build_special_index() {
-    for (auto& b : special_by_first_byte_) b.clear();
+    special_root_child_.fill(-1);
+    special_trie_nodes_.clear();
+    special_trie_edges_.clear();
     has_special_tokens_ = false;
-    for (uint32_t i = 0; i < special_tokens_.size(); ++i) {
-        const auto& sp = special_tokens_[i].first;
-        if (sp.empty()) continue;
-        special_by_first_byte_[static_cast<unsigned char>(sp[0])].push_back(i);
+    if (special_tokens_.empty()) return;
+
+    struct BuildNode {
+        std::vector<std::pair<uint8_t, uint32_t>> children;
+        int32_t match_id = -1;
+        uint16_t match_len = 0;
+    };
+    std::vector<BuildNode> nodes(1);
+
+    for (const auto& [sp, id] : special_tokens_) {
+        if (sp.empty() || sp.size() > 65535) continue;
         has_special_tokens_ = true;
+        uint32_t cur = 0;
+        for (unsigned char ch : sp) {
+            uint32_t next = 0;
+            bool found = false;
+            for (const auto& [ec, child] : nodes[cur].children) {
+                if (ec == ch) {
+                    next = child;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                next = static_cast<uint32_t>(nodes.size());
+                nodes[cur].children.emplace_back(ch, next);
+                nodes.emplace_back();
+            }
+            cur = next;
+        }
+        // special_tokens_ is stable-sorted descending by length; preserve first match on duplicates.
+        if (nodes[cur].match_id < 0) {
+            nodes[cur].match_id = static_cast<int32_t>(id);
+            nodes[cur].match_len = static_cast<uint16_t>(sp.size());
+        }
+    }
+
+    if (!has_special_tokens_) return;
+
+    special_trie_nodes_.resize(nodes.size());
+    size_t total_edges = 0;
+    for (const auto& bn : nodes) total_edges += bn.children.size();
+    special_trie_edges_.reserve(total_edges);
+
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        auto& chs = nodes[i].children;
+        std::sort(chs.begin(), chs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        TrieNode& tn = special_trie_nodes_[i];
+        tn.edge_off = static_cast<uint32_t>(special_trie_edges_.size());
+        tn.edge_len = static_cast<uint16_t>(chs.size());
+        tn.match_id = nodes[i].match_id;
+        tn.match_len = nodes[i].match_len;
+        for (const auto& [c, child] : chs) {
+            special_trie_edges_.push_back(TrieEdge{c, child});
+            if (i == 0) {
+                special_root_child_[c] = static_cast<int32_t>(child);
+            }
+        }
     }
 }
 
@@ -157,40 +324,47 @@ Tokenizer Tokenizer::from_vocab_and_merges(
     uint32_t unk_id) {
     Tokenizer tok;
     tok.id_to_token_ = std::move(vocab);
-    tok.is_special_.assign(tok.id_to_token_.size(), false);
+    tok.is_special_.assign(tok.id_to_token_.size(), 0);
     tok.bos_id_ = bos_id;
     tok.eos_id_ = eos_id;
     tok.unk_id_ = unk_id;
-    tok.token_to_id_.reserve(tok.id_to_token_.size());
     for (uint32_t i = 0; i < tok.id_to_token_.size(); ++i) {
-        tok.token_to_id_[tok.id_to_token_[i]] = i;
         if (i < token_types.size() && (token_types[i] == 3 || token_types[i] == 4)) {
-            tok.is_special_[i] = true;
+            tok.is_special_[i] = 1;
             tok.special_tokens_.emplace_back(tok.id_to_token_[i], i);
         }
     }
+    tok.build_vocab_table();
     std::stable_sort(tok.special_tokens_.begin(), tok.special_tokens_.end(),
                      [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
     tok.build_special_index();
     tok.build_merge_table(merges);
-    tok.uses_gpt2_bytes_ = tok.token_to_id_.find(std::string_view("\xC4\xA0")) != tok.token_to_id_.end();
+    tok.uses_gpt2_bytes_ = tok.find_token_id("\xC4\xA0").has_value();
+    tok.build_decoded_lut();
     return tok;
 }
 
 Tokenizer Tokenizer::create_byte_fallback(uint32_t vocab_size) {
     Tokenizer tok;
     tok.id_to_token_.resize(std::max<uint32_t>(vocab_size, 260));
-    tok.is_special_.assign(tok.id_to_token_.size(), false);
+    tok.is_special_.assign(tok.id_to_token_.size(), 0);
     tok.id_to_token_[0] = "<unk>";
     tok.id_to_token_[1] = "<s>";
     tok.id_to_token_[2] = "</s>";
-    tok.is_special_[0] = tok.is_special_[1] = tok.is_special_[2] = true;
+    tok.is_special_[0] = tok.is_special_[1] = tok.is_special_[2] = 1;
+    // Populate only the 256 byte tokens in vocab_table_ (matching original byte-fallback semantics).
+    tok.vocab_table_.assign(512, VocabSlot{});
+    const size_t mask = 511;
     for (uint32_t b = 0; b < 256; ++b) {
         std::string s(1, static_cast<char>(b));
         uint32_t id = b + 3;
         tok.id_to_token_[id] = s;
-        tok.token_to_id_[s] = id;
+        const uint64_t h = fnv1a_str(s);
+        size_t idx = static_cast<size_t>(h) & mask;
+        while (tok.vocab_table_[idx].hash != 0) idx = (idx + 1) & mask;
+        tok.vocab_table_[idx] = VocabSlot{h, id};
     }
+    tok.build_decoded_lut();
     return tok;
 }
 
@@ -220,36 +394,47 @@ Result<Tokenizer> Tokenizer::load_from_dir(const std::string& model_dir) {
     if (!vocab || !vocab->is_object()) return err("Missing vocab in tokenizer.json");
 
     uint32_t max_id = 0;
-    tok.token_to_id_.reserve(vocab->as_object().size());
+    for (const auto& [k, v] : vocab->as_object()) {
+        if (v.is_number()) {
+            max_id = std::max(max_id, static_cast<uint32_t>(v.as_int()));
+        }
+    }
+    const auto* added = parsed.value().find("added_tokens");
+    if (added && added->is_array()) {
+        for (const auto& item : added->as_array()) {
+            if (!item.is_object()) continue;
+            const auto* id_v = item.find("id");
+            const auto* c_v = item.find("content");
+            if (id_v && id_v->is_number() && c_v && c_v->is_string()) {
+                max_id = std::max(max_id, static_cast<uint32_t>(id_v->as_int()));
+            }
+        }
+    }
+
+    tok.id_to_token_.resize(max_id + 1);
+    tok.is_special_.assign(max_id + 1, 0);
     for (const auto& [k, v] : vocab->as_object()) {
         if (v.is_number()) {
             uint32_t id = static_cast<uint32_t>(v.as_int());
-            max_id = std::max(max_id, id);
-            tok.token_to_id_[k] = id;
+            if (id < tok.id_to_token_.size()) tok.id_to_token_[id] = k;
         }
     }
-    if (const auto* added = parsed.value().find("added_tokens"); added && added->is_array()) {
+    if (added && added->is_array()) {
         for (const auto& item : added->as_array()) {
             if (!item.is_object()) continue;
             const auto* id_v = item.find("id");
             const auto* c_v = item.find("content");
             if (id_v && id_v->is_number() && c_v && c_v->is_string()) {
                 uint32_t id = static_cast<uint32_t>(id_v->as_int());
-                max_id = std::max(max_id, id);
-                tok.token_to_id_[c_v->as_string()] = id;
+                if (id < tok.id_to_token_.size()) {
+                    tok.id_to_token_[id] = c_v->as_string();
+                    tok.is_special_[id] = 1;
+                }
                 tok.special_tokens_.emplace_back(c_v->as_string(), id);
             }
         }
     }
-
-    tok.id_to_token_.resize(max_id + 1);
-    tok.is_special_.assign(max_id + 1, false);
-    for (const auto& [k, id] : tok.token_to_id_) {
-        if (id < tok.id_to_token_.size()) tok.id_to_token_[id] = k;
-    }
-    for (const auto& [content, id] : tok.special_tokens_) {
-        if (id < tok.is_special_.size()) tok.is_special_[id] = true;
-    }
+    tok.build_vocab_table();
 
     std::stable_sort(tok.special_tokens_.begin(), tok.special_tokens_.end(),
                      [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
@@ -269,37 +454,27 @@ Result<Tokenizer> Tokenizer::load_from_dir(const std::string& model_dir) {
         tok.build_merge_table(merge_list);
     }
 
-    tok.uses_gpt2_bytes_ = tok.token_to_id_.find(std::string_view("\xC4\xA0")) != tok.token_to_id_.end();
+    tok.uses_gpt2_bytes_ = tok.find_token_id("\xC4\xA0").has_value();
+    tok.build_decoded_lut();
 
-    if (auto it = tok.token_to_id_.find(std::string_view("<s>")); it != tok.token_to_id_.end()) tok.bos_id_ = it->second;
-    else if (auto it2 = tok.token_to_id_.find(std::string_view("<|begin_of_text|>")); it2 != tok.token_to_id_.end()) tok.bos_id_ = it2->second;
+    if (auto id = tok.find_token_id("<s>")) tok.bos_id_ = *id;
+    else if (auto id2 = tok.find_token_id("<|begin_of_text|>")) tok.bos_id_ = *id2;
 
-    if (auto it = tok.token_to_id_.find(std::string_view("</s>")); it != tok.token_to_id_.end()) tok.eos_id_ = it->second;
-    else if (auto it2 = tok.token_to_id_.find(std::string_view("<|im_end|>")); it2 != tok.token_to_id_.end()) tok.eos_id_ = it2->second;
-    else if (auto it3 = tok.token_to_id_.find(std::string_view("<|eot_id|>")); it3 != tok.token_to_id_.end()) tok.eos_id_ = it3->second;
+    if (auto id = tok.find_token_id("</s>")) tok.eos_id_ = *id;
+    else if (auto id2 = tok.find_token_id("<|im_end|>")) tok.eos_id_ = *id2;
+    else if (auto id3 = tok.find_token_id("<|eot_id|>")) tok.eos_id_ = *id3;
 
     return tok;
 }
 
-void Tokenizer::encode_segment_into(std::string_view segment, std::vector<uint32_t>& out) const {
+void Tokenizer::encode_segment_into(
+    std::string_view segment,
+    std::vector<uint32_t>& out,
+    EncodeScratch& es) const {
     if (segment.empty()) return;
 
-    struct Sym {
-        uint32_t off;
-        uint32_t len;
-        int32_t prev;
-        int32_t next;
-        uint32_t ver;
-        bool alive;
-    };
-
-    struct MergeCand {
-        uint32_t rank;
-        uint32_t off;
-        int32_t left;
-        uint32_t left_ver;
-        uint32_t right_ver;
-    };
+    using Sym = EncodeScratch::Sym;
+    using MergeCand = EncodeScratch::MergeCand;
 
     struct CandGreater {
         bool operator()(const MergeCand& a, const MergeCand& b) const noexcept {
@@ -307,12 +482,8 @@ void Tokenizer::encode_segment_into(std::string_view segment, std::vector<uint32
         }
     };
 
-    std::string scratch;
-    std::vector<Sym> syms;
-    std::vector<MergeCand> heap_buf;
-
     auto encode_piece = [&](std::string_view piece) {
-        const std::string_view transformed = gpt2_transform_view(piece, uses_gpt2_bytes_, scratch);
+        const std::string_view transformed = gpt2_transform_view(piece, uses_gpt2_bytes_, es.piece_buf);
 
         if (merge_table_.empty()) {
             size_t pos = 0;
@@ -320,9 +491,8 @@ void Tokenizer::encode_segment_into(std::string_view segment, std::vector<uint32
                 size_t max_len = std::min<size_t>(24, transformed.size() - pos);
                 bool matched = false;
                 for (size_t len = max_len; len >= 1; --len) {
-                    auto it = token_to_id_.find(transformed.substr(pos, len));
-                    if (it != token_to_id_.end()) {
-                        out.push_back(it->second);
+                    if (auto id = find_token_id(transformed.substr(pos, len))) {
+                        out.push_back(*id);
                         pos += len;
                         matched = true;
                         break;
@@ -336,75 +506,74 @@ void Tokenizer::encode_segment_into(std::string_view segment, std::vector<uint32
             return;
         }
 
-        if (auto direct = token_to_id_.find(transformed); direct != token_to_id_.end()) {
-            out.push_back(direct->second);
+        if (auto direct = find_token_id(transformed)) {
+            out.push_back(*direct);
             return;
         }
 
         // Split into UTF-8 codepoint slices (zero per-symbol string allocations).
-        syms.clear();
+        es.syms.clear();
         for (size_t i = 0; i < transformed.size();) {
             unsigned char c = static_cast<unsigned char>(transformed[i]);
             size_t len = 1;
             if ((c & 0xE0u) == 0xC0u && i + 1 < transformed.size()) len = 2;
             else if ((c & 0xF0u) == 0xE0u && i + 2 < transformed.size()) len = 3;
             else if ((c & 0xF8u) == 0xF0u && i + 3 < transformed.size()) len = 4;
-            const int32_t idx = static_cast<int32_t>(syms.size());
-            syms.push_back(Sym{static_cast<uint32_t>(i), static_cast<uint32_t>(len), idx - 1, idx + 1, 0u, true});
+            const int32_t idx = static_cast<int32_t>(es.syms.size());
+            es.syms.push_back(Sym{static_cast<uint32_t>(i), static_cast<uint32_t>(len), idx - 1, idx + 1, 0u, true});
             i += len;
         }
-        if (syms.empty()) return;
-        syms.back().next = -1;
+        if (es.syms.empty()) return;
+        es.syms.back().next = -1;
 
         const auto sym_sv = [&](const Sym& s) noexcept {
             return std::string_view(transformed.data() + s.off, s.len);
         };
 
         // O(L log L) BPE via intrusive doubly-linked list + versioned min-heap ordered by (rank, left_off).
-        if (syms.size() >= 2) {
-            heap_buf.clear();
+        if (es.syms.size() >= 2) {
+            es.heap_buf.clear();
             const CandGreater cmp{};
             auto push_pair = [&](int32_t l) {
-                const int32_t r = syms[l].next;
+                const int32_t r = es.syms[l].next;
                 if (r < 0) return;
                 uint32_t rank = 0;
-                if (find_merge_rank(sym_sv(syms[l]), sym_sv(syms[r]), rank)) {
-                    heap_buf.push_back(MergeCand{rank, syms[l].off, l, syms[l].ver, syms[r].ver});
-                    std::push_heap(heap_buf.begin(), heap_buf.end(), cmp);
+                if (find_merge_rank(sym_sv(es.syms[l]), sym_sv(es.syms[r]), rank)) {
+                    es.heap_buf.push_back(MergeCand{rank, es.syms[l].off, l, es.syms[l].ver, es.syms[r].ver});
+                    std::push_heap(es.heap_buf.begin(), es.heap_buf.end(), cmp);
                 }
             };
-            for (int32_t i = 0; i + 1 < static_cast<int32_t>(syms.size()); ++i) {
+            for (int32_t i = 0; i + 1 < static_cast<int32_t>(es.syms.size()); ++i) {
                 push_pair(i);
             }
-            while (!heap_buf.empty()) {
-                std::pop_heap(heap_buf.begin(), heap_buf.end(), cmp);
-                const MergeCand cand = heap_buf.back();
-                heap_buf.pop_back();
-                Sym& ls = syms[cand.left];
+            while (!es.heap_buf.empty()) {
+                std::pop_heap(es.heap_buf.begin(), es.heap_buf.end(), cmp);
+                const MergeCand cand = es.heap_buf.back();
+                es.heap_buf.pop_back();
+                Sym& ls = es.syms[cand.left];
                 if (!ls.alive || ls.ver != cand.left_ver || ls.next < 0) continue;
                 const int32_t right = ls.next;
-                Sym& rs = syms[right];
+                Sym& rs = es.syms[right];
                 if (!rs.alive || rs.ver != cand.right_ver) continue;
 
                 ls.len += rs.len;
                 ls.next = rs.next;
                 ++ls.ver;
                 rs.alive = false;
-                if (rs.next >= 0) syms[rs.next].prev = cand.left;
+                if (rs.next >= 0) es.syms[rs.next].prev = cand.left;
                 if (ls.prev >= 0) push_pair(ls.prev);
                 if (ls.next >= 0) push_pair(cand.left);
             }
         }
 
-        for (int32_t cur = 0; cur >= 0; cur = syms[cur].next) {
-            const std::string_view sv = sym_sv(syms[cur]);
-            auto it = token_to_id_.find(sv);
-            if (it != token_to_id_.end()) {
-                out.push_back(it->second);
+        for (int32_t cur = 0; cur >= 0; cur = es.syms[cur].next) {
+            const std::string_view sv = sym_sv(es.syms[cur]);
+            if (auto id = find_token_id(sv)) {
+                out.push_back(*id);
             } else {
                 for (size_t k = 0; k < sv.size(); ++k) {
-                    auto cit = token_to_id_.find(sv.substr(k, 1));
-                    out.push_back(cit != token_to_id_.end() ? cit->second : unk_id_);
+                    auto cid = find_token_id(sv.substr(k, 1));
+                    out.push_back(cid ? *cid : unk_id_);
                 }
             }
         }
@@ -442,91 +611,98 @@ std::vector<uint32_t> Tokenizer::encode(const std::string& text, bool add_bos) c
     std::vector<uint32_t> ids;
     ids.reserve(text.size() / 3 + (add_bos ? 2 : 1));
     if (add_bos) ids.push_back(bos_id_);
+    EncodeScratch scratch;
     if (!has_special_tokens_) {
-        encode_segment_into(text, ids);
+        encode_segment_into(text, ids, scratch);
         return ids;
     }
 
-    // Single-pass O(N) first-byte indexed special token scanner (preserves earliest-position, longest-match).
+    // Single-pass O(N) flat CSR prefix-trie special token scanner
+    // (O(1) first-byte reject LUT + O(L_match log deg) longest-match walk).
     size_t seg_start = 0;
     size_t p = 0;
     const size_t n = text.size();
+    const char* data = text.data();
     while (p < n) {
-        const auto& bucket = special_by_first_byte_[static_cast<unsigned char>(text[p])];
-        if (!bucket.empty()) {
-            const size_t rem = n - p;
-            bool matched = false;
-            for (uint32_t idx : bucket) {
-                const auto& [sp, id] = special_tokens_[idx];
-                if (sp.size() <= rem && std::memcmp(text.data() + p, sp.data(), sp.size()) == 0) {
-                    if (p > seg_start) {
-                        encode_segment_into(std::string_view(text.data() + seg_start, p - seg_start), ids);
+        int32_t node = special_root_child_[static_cast<unsigned char>(data[p])];
+        if (node >= 0) {
+            int32_t best_id = -1;
+            size_t best_len = 0;
+            if (special_trie_nodes_[node].match_id >= 0) {
+                best_id = special_trie_nodes_[node].match_id;
+                best_len = special_trie_nodes_[node].match_len;
+            }
+            size_t q = p + 1;
+            while (q < n) {
+                const TrieNode& tn = special_trie_nodes_[node];
+                if (tn.edge_len == 0) break;
+                const uint8_t ch = static_cast<uint8_t>(data[q]);
+                const TrieEdge* edges = special_trie_edges_.data() + tn.edge_off;
+                int32_t next_node = -1;
+                if (tn.edge_len <= 8) {
+                    for (uint16_t e = 0; e < tn.edge_len; ++e) {
+                        if (edges[e].ch == ch) {
+                            next_node = static_cast<int32_t>(edges[e].child);
+                            break;
+                        }
                     }
-                    ids.push_back(id);
-                    p += sp.size();
-                    seg_start = p;
-                    matched = true;
-                    break;
+                } else {
+                    uint16_t lo = 0, hi = tn.edge_len;
+                    while (lo < hi) {
+                        uint16_t mid = static_cast<uint16_t>(lo + ((hi - lo) >> 1));
+                        if (edges[mid].ch < ch) lo = static_cast<uint16_t>(mid + 1);
+                        else hi = mid;
+                    }
+                    if (lo < tn.edge_len && edges[lo].ch == ch) {
+                        next_node = static_cast<int32_t>(edges[lo].child);
+                    }
+                }
+                if (next_node < 0) break;
+                node = next_node;
+                ++q;
+                if (special_trie_nodes_[node].match_id >= 0) {
+                    best_id = special_trie_nodes_[node].match_id;
+                    best_len = special_trie_nodes_[node].match_len;
                 }
             }
-            if (matched) continue;
+            if (best_id >= 0) {
+                if (p > seg_start) {
+                    encode_segment_into(std::string_view(data + seg_start, p - seg_start), ids, scratch);
+                }
+                ids.push_back(static_cast<uint32_t>(best_id));
+                p += best_len;
+                seg_start = p;
+                continue;
+            }
         }
         ++p;
     }
     if (seg_start < n) {
-        encode_segment_into(std::string_view(text.data() + seg_start, n - seg_start), ids);
+        encode_segment_into(std::string_view(data + seg_start, n - seg_start), ids, scratch);
     }
     return ids;
 }
 
 void Tokenizer::append_decoded_token(uint32_t token_id, std::string& out) const {
-    if (token_id >= id_to_token_.size()) return;
-    const std::string& s = id_to_token_[token_id];
-    const size_t n = s.size();
-    const char* data = s.data();
-    size_t chunk_start = 0;
-    for (size_t i = 0; i < n;) {
-        const unsigned char c = static_cast<unsigned char>(data[i]);
-        if (uses_gpt2_bytes_ && c == 0xC4u && i + 1 < n) {
-            const unsigned char c1 = static_cast<unsigned char>(data[i + 1]);
-            char rep = 0;
-            if (c1 == 0xA0u) rep = ' ';
-            else if (c1 == 0x8Au) rep = '\n';
-            else if (c1 == 0x89u) rep = '\t';
-            else if (c1 == 0x8Du) rep = '\r';
-            if (rep != 0) {
-                if (i > chunk_start) out.append(data + chunk_start, i - chunk_start);
-                out.push_back(rep);
-                i += 2;
-                chunk_start = i;
-                continue;
-            }
-        } else if (c == 0xE2u && i + 2 < n &&
-                   static_cast<unsigned char>(data[i + 1]) == 0x96u &&
-                   static_cast<unsigned char>(data[i + 2]) == 0x81u) {
-            if (i > chunk_start) out.append(data + chunk_start, i - chunk_start);
-            out.push_back(' ');
-            i += 3;
-            chunk_start = i;
-            continue;
-        }
-        ++i;
-    }
-    if (chunk_start < n) {
-        out.append(data + chunk_start, n - chunk_start);
-    }
+    if (token_id >= decoded_spans_.size()) return;
+    const DecodedSpan& sp = decoded_spans_[token_id];
+    out.append(decoded_arena_.data() + sp.off, sp.len);
 }
 
 std::string Tokenizer::decode_token(uint32_t token_id) const {
-    std::string out;
-    if (token_id < id_to_token_.size()) out.reserve(id_to_token_[token_id].size());
-    append_decoded_token(token_id, out);
-    return out;
+    if (token_id >= decoded_spans_.size()) return {};
+    const DecodedSpan& sp = decoded_spans_[token_id];
+    return std::string(decoded_arena_.data() + sp.off, sp.len);
 }
 
 std::string Tokenizer::decode(const std::vector<uint32_t>& tokens, bool skip_special) const {
+    size_t total_bytes = 0;
+    for (uint32_t id : tokens) {
+        if (skip_special && id < is_special_.size() && is_special_[id]) continue;
+        if (id < decoded_spans_.size()) total_bytes += decoded_spans_[id].len;
+    }
     std::string out;
-    out.reserve(tokens.size() * 4);
+    out.reserve(total_bytes);
     for (uint32_t id : tokens) {
         if (skip_special && id < is_special_.size() && is_special_[id]) continue;
         append_decoded_token(id, out);
